@@ -425,7 +425,7 @@ pub struct IoDelay {
 
 /// An object list as written: the accessor that named it (`get_clocks`, `get_pins`, … `list`, or
 /// `""` for a bare name or brace list) and the names it resolves to.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Default)]
 pub struct Objects {
     pub accessor: String,
     pub names: Vec<String>,
@@ -451,6 +451,82 @@ impl Objects {
     /// level (`ParseTokens` runs `Tcl_ParseCommand` on it to find its `]`, then evaluates it), so
     /// d² on the text, as this now is.
     pub(crate) fn of(tok: &str) -> Objects {
+        // Built bottom-up from a stack of the levels being read, so a nest as deep as an
+        // `append_to_collection` chain grows it (one level per append) never deepens the call
+        // stack: each level's elements are read in order, then the level is finished.
+        let mut stack = vec![ObjectsLevel::start(tok)];
+        loop {
+            let top = stack.last_mut().expect("the stack holds the level being read");
+            if let Some(child) = top.next_element() {
+                stack.push(ObjectsLevel::start(&child));
+                continue;
+            }
+            let done = stack.pop().expect("the level just read").finish();
+            match stack.last_mut() {
+                Some(parent) => parent.object.items.push(done),
+                None => return done,
+            }
+        }
+    }
+}
+
+// Clone and compare level by level, from a stack: an `append_to_collection` chain nests its
+// collection one level per append, and the derived forms made a call per level. (Dropping one is
+// the compiler's, a small frame per level: no `Drop` here, which would forbid building an
+// `Objects` with `..Default::default()`, as consumers do.)
+impl Objects {
+    /// This list without its elements.
+    fn level(&self) -> Objects {
+        Objects { accessor: self.accessor.clone(), names: self.names.clone(), flags: self.flags.clone(), keys: self.keys.clone(), items: Vec::with_capacity(self.items.len()) }
+    }
+}
+
+impl Clone for Objects {
+    fn clone(&self) -> Objects {
+        let mut stack = vec![(self, 0usize, self.level())];
+        loop {
+            let (from, next, _) = stack.last_mut().expect("the level being copied");
+            if let Some(child) = from.items.get(*next) {
+                *next += 1;
+                stack.push((child, 0, child.level()));
+                continue;
+            }
+            let (_, _, done) = stack.pop().expect("the level just copied");
+            match stack.last_mut() {
+                Some((_, _, outer)) => outer.items.push(done),
+                None => return done,
+            }
+        }
+    }
+}
+
+impl PartialEq for Objects {
+    fn eq(&self, other: &Objects) -> bool {
+        let mut stack = vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            if a.accessor != b.accessor || a.names != b.names || a.flags != b.flags || a.keys != b.keys || a.items.len() != b.items.len() {
+                return false;
+            }
+            stack.extend(a.items.iter().zip(&b.items));
+        }
+        true
+    }
+}
+
+impl Eq for Objects {}
+
+/// One level of [`Objects::of`] while its elements are read.
+struct ObjectsLevel {
+    tok: String,
+    object: Objects,
+    /// `[list …]` / `[concat …]`: the words after the command, each an element.
+    elements: Vec<String>,
+    next: usize,
+    list_names: bool,
+}
+
+impl ObjectsLevel {
+    fn start(tok: &str) -> ObjectsLevel {
         let accessor = tok.strip_prefix('[').and_then(|i| first_token(i.trim_end_matches(']').trim())).unwrap_or_default();
         let raw = tok.strip_prefix('[').and_then(|i| i.strip_suffix(']')).map(|i| tokenize(i.trim()));
         // `resolve_objs` reads the same text with this same first word as a list: the elements'
@@ -458,9 +534,9 @@ impl Objects {
         // they are: neither has options)
         let list_names = matches!(accessor.as_str(), "list" | "concat") && raw.as_ref().and_then(|r| r.first()) == Some(&accessor);
         let parts = raw.map(expand_abbreviations).unwrap_or_default();
-        let (mut flags, mut keys_written, mut items) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut flags, mut keys_written, mut elements) = (Vec::new(), Vec::new(), Vec::new());
         match accessor.as_str() {
-            "list" | "concat" => items = parts.iter().skip(1).map(|p| Objects::of(p)).collect::<Vec<Objects>>(),
+            "list" | "concat" => elements = parts.into_iter().skip(1).collect(),
             _ if parts.iter().any(|p| p == "-filter" || p == "-of_objects") => {}
             _ => {
                 let keys = crate::sdc_flags::keys(&accessor);
@@ -481,8 +557,19 @@ impl Objects {
                 }
             }
         }
-        let names = if list_names { items.iter().flat_map(|o| o.names.iter().cloned()).collect() } else { resolve_objs(tok) };
-        Objects { accessor, names, flags, keys: keys_written, items }
+        let object = Objects { accessor, names: Vec::new(), flags, keys: keys_written, items: Vec::new() };
+        ObjectsLevel { tok: tok.to_string(), object, elements, next: 0, list_names }
+    }
+
+    fn next_element(&mut self) -> Option<String> {
+        let e = self.elements.get_mut(self.next).map(std::mem::take);
+        self.next += 1;
+        e
+    }
+
+    fn finish(mut self) -> Objects {
+        self.object.names = if self.list_names { self.object.items.iter().flat_map(|o| o.names.iter().cloned()).collect() } else { resolve_objs(&self.tok) };
+        self.object
     }
 }
 
@@ -1704,28 +1791,48 @@ fn all_ports_except(tok: &str) -> Option<(String, Vec<String>)> {
 }
 
 fn resolve_objs(tok: &str) -> Vec<String> {
+    // Level by level from a work list, in the order written: an element is resolved where it
+    // stands, as the recursion did, and a nest as deep as an `append_to_collection` chain grows
+    // it (one level per append) never deepens the call stack.
+    let mut names = Vec::new();
+    let mut work = vec![ObjWork::Tok(tok.to_string())];
+    while let Some(w) = work.pop() {
+        match w {
+            ObjWork::Names(n) => names.extend(n),
+            ObjWork::Tok(t) => {
+                let mut level = Vec::new();
+                resolve_level(&t, &mut level);
+                work.extend(level.into_iter().rev());
+            }
+        }
+    }
+    names
+}
+
+/// A piece of [`resolve_objs`]' answer: names, or a token still to resolve in their place.
+enum ObjWork {
+    Names(Vec<String>),
+    Tok(String),
+}
+
+/// One level of [`resolve_objs`]: its names, and in their place each element still to resolve.
+fn resolve_level(tok: &str, out: &mut Vec<ObjWork>) {
     if let Some(inner) = tok.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         let inner = inner.trim();
         let parts = tokenize(inner);
         if parts.is_empty() {
-            return Vec::new();
+            return;
         }
         match parts[0].as_str() {
-            "all_inputs" => return vec!["*INPUTS*".into()],
-            "all_outputs" => return vec!["*OUTPUTS*".into()],
-            "all_registers" => return vec!["*REGS*".into()],
+            "all_inputs" => out.push(ObjWork::Names(vec!["*INPUTS*".into()])),
+            "all_outputs" => out.push(ObjWork::Names(vec!["*OUTPUTS*".into()])),
+            "all_registers" => out.push(ObjWork::Names(vec!["*REGS*".into()])),
             // `[list [get_ports a] [get_ports b] ...]` — a Tcl list of object collections,
             // which real sign-off SDCs use for wide exceptions. Resolve each element and
             // concatenate. Without this the whole construct collapsed to the literal token
             // `list`, which matches nothing in the design: the exception silently did not
             // apply, and the timer went on timing paths the SDC meant to cut.
-            "list" | "concat" => {
-                let mut names = Vec::new();
-                for p in &parts[1..] {
-                    names.extend(resolve_objs(p));
-                }
-                return names;
-            }
+            "list" | "concat" => out.extend(parts.into_iter().skip(1).map(ObjWork::Tok)),
             "get_ports" | "get_pins" | "get_clocks" | "get_nets" | "get_cells" | "get_lib_cells" | "get_lib_pins" | "get_libs" => {
                 // The patterns are the POSITIONAL arguments: a key (`-filter`, `-of_objects`,
                 // `-hsc`, abbreviated or not) takes the next word as its value, a flag
@@ -1736,7 +1843,8 @@ fn resolve_objs(tok: &str) -> Vec<String> {
                 // evaluated there (one it cannot evaluate was refused by the command already).
                 if parts.iter().any(|p| p == "-filter" || p == "-of_objects") {
                     if let Some(Ok(names)) = with_design(|d| crate::sdc_query::eval(&parts, d)) {
-                        return names;
+                        out.push(ObjWork::Names(names));
+                        return;
                     }
                 }
                 let keys = crate::sdc_flags::keys(&parts[0]);
@@ -1753,7 +1861,8 @@ fn resolve_objs(tok: &str) -> Vec<String> {
                     if p.starts_with("[concat") {
                         // names computed by a nested `[concat …]` (a `get_object_name`, see
                         // `dialect_queries`) are this query's patterns
-                        names.extend(resolve_objs(p));
+                        out.push(ObjWork::Names(std::mem::take(&mut names)));
+                        out.push(ObjWork::Tok(p.clone()));
                     } else if regexp && !p.starts_with('-') {
                         names.extend(p.split_whitespace().map(|s| s.to_string()));
                     } else if !p.starts_with('-') {
@@ -1761,13 +1870,14 @@ fn resolve_objs(tok: &str) -> Vec<String> {
                     }
                     k += 1;
                 }
-                return names;
+                out.push(ObjWork::Names(names));
             }
-            _ => return vec![parts[0].clone()],
+            _ => out.push(ObjWork::Names(vec![parts[0].clone()])),
         }
+        return;
     }
     // brace list or bare name -> split on whitespace
-    tok.split_whitespace().flat_map(|s| read_pattern("", s)).collect()
+    out.push(ObjWork::Names(tok.split_whitespace().flat_map(|s| read_pattern("", s)).collect()));
 }
 
 /// One object pattern as the design in scope reads it ([`SdcDesign::read_pattern`]: under
@@ -2074,7 +2184,6 @@ fn dialect_queries(line: &str) -> String {
 
 /// [`unknown_command`] in the `[...]` substitutions of `line` only, not its own command word.
 fn unknown_substituted_command(line: &str) -> Option<String> {
-    let cs: Vec<char> = line.chars().collect();
     let is_subscript = |s: &str| {
         let s = s.trim();
         !s.is_empty() && (s.chars().all(|c| c.is_ascii_digit()) || s == "*" || {
@@ -2083,7 +2192,42 @@ fn unknown_substituted_command(line: &str) -> Option<String> {
                 && a.chars().all(|c| c.is_ascii_digit()) && b.chars().all(|c| c.is_ascii_digit()))
         })
     };
-    // the substitutions at this level, as (inner text), skipping braced words and escapes
+    // Each substitution's own substitutions first, then its command word, in order, from a stack
+    // of the levels being read: a nest as deep as an `append_to_collection` chain grows it never
+    // deepens the call stack. `check` is the command word to check once a level is done (none
+    // for a query this reader knows beyond the reference's: `remove_from_collection`, see
+    // `all_ports_except`; `load_of`, never evaluated: its own arguments are still checked, and a
+    // form it does not read is refused with its command rather than stopping the read).
+    struct Level {
+        subs: Vec<String>,
+        next: usize,
+        check: Option<String>,
+    }
+    let mut stack = vec![Level { subs: substitutions_here(line), next: 0, check: None }];
+    while let Some(top) = stack.last_mut() {
+        if let Some(inner) = top.subs.get(top.next).cloned() {
+            top.next += 1;
+            if is_subscript(&inner) {
+                continue;
+            }
+            let own = tokenize(inner.trim()).first().is_some_and(|c| EXTENSION_QUERIES.contains(&c.as_str()));
+            stack.push(Level { subs: substitutions_here(&inner), next: 0, check: (!own).then_some(inner) });
+            continue;
+        }
+        let done = stack.pop().expect("the level just read");
+        if let Some(word) = done.check.and_then(|inner| tokenize(inner.trim()).into_iter().next()) {
+            if let Err(why) = resolve_command(&word) {
+                return Some(why);
+            }
+        }
+    }
+    None
+}
+
+/// The `[...]` substitutions at the top level of `line`, as (inner text), skipping braced words
+/// and escapes ([`unknown_substituted_command`]).
+fn substitutions_here(line: &str) -> Vec<String> {
+    let cs: Vec<char> = line.chars().collect();
     let mut subs = Vec::new();
     let (mut i, mut brace) = (0usize, 0i32);
     while i < cs.len() {
@@ -2115,19 +2259,7 @@ fn unknown_substituted_command(line: &str) -> Option<String> {
         }
         i += 1;
     }
-    for inner in &subs {
-        if is_subscript(inner) {
-            continue;
-        }
-        // a query this reader knows beyond the reference's (`remove_from_collection`, see
-        // `all_ports_except`; `load_of`, never evaluated): its own arguments are still checked,
-        // and a form it does not read is refused with its command rather than stopping the read
-        let own = tokenize(inner.trim()).first().is_some_and(|c| EXTENSION_QUERIES.contains(&c.as_str()));
-        if let Some(why) = if own { unknown_substituted_command(inner) } else { unknown_command(inner) } {
-            return Some(why);
-        }
-    }
-    None
+    subs
 }
 
 /// Abbreviations, expanded as the reference expands them before a command runs: a command name
@@ -2246,17 +2378,87 @@ impl Words {
     }
 }
 
+impl Drop for Words {
+    /// Level by level: the parse of a nest as deep as an `append_to_collection` chain grows it
+    /// is freed without a call per level.
+    fn drop(&mut self) {
+        let mut pending: Vec<std::rc::Rc<Words>> = self.subs.iter_mut().filter_map(|c| c.take().flatten()).collect();
+        while let Some(rc) = pending.pop() {
+            if let Ok(mut w) = std::rc::Rc::try_unwrap(rc) {
+                pending.extend(w.subs.iter_mut().filter_map(|c| c.take().flatten()));
+            }
+        }
+    }
+}
+
+/// What a check walking a [`Words`] parse ([`walk_words`]) is shown.
+enum WordsEvent<'a> {
+    /// A command reached, before its words: the root, then each `[…]` word's command.
+    Enter(&'a Words),
+    /// Word `k` of a command, before its own `[…]` command (if any) is entered.
+    Word(&'a Words, usize),
+}
+
+/// What the check does next.
+enum Walk<T> {
+    Stop(T),
+    /// Do not enter this word's `[…]` command.
+    Skip,
+    Descend,
+}
+
+/// The walk every check of a command's [`Words`] makes, as the recursion each made: a command,
+/// then its words from `start` (each `[…]` word's command walked whole before the next word), from
+/// a stack of the commands being read, so a nest as deep as an `append_to_collection` chain grows
+/// it never deepens the call stack. A `[…]` command's words are walked from 1 (after its name).
+fn walk_words<T>(root: &std::rc::Rc<Words>, start: usize, mut visit: impl FnMut(WordsEvent<'_>) -> Walk<T>) -> Option<T> {
+    if let Walk::Stop(r) = visit(WordsEvent::Enter(root)) {
+        return Some(r);
+    }
+    let mut stack = vec![(root.clone(), start)];
+    while let Some(top) = stack.last_mut() {
+        let k = top.1;
+        if k >= top.0.toks.len() {
+            stack.pop();
+            continue;
+        }
+        top.1 += 1;
+        let node = top.0.clone();
+        match visit(WordsEvent::Word(&node, k)) {
+            Walk::Stop(r) => return Some(r),
+            Walk::Skip => continue,
+            Walk::Descend => {}
+        }
+        if let Some(sub) = node.sub(k) {
+            if let Walk::Stop(r) = visit(WordsEvent::Enter(&sub)) {
+                return Some(r);
+            }
+            stack.push((sub, 1));
+        }
+    }
+    None
+}
+
 /// The first object query in `toks` (at any depth of `[...]`) this reader cannot evaluate, as
 /// written: `-filter`, `-of_objects` and `-regexp` select objects by the design's properties and
 /// connectivity (and `-regexp` by a different pattern language), which needs the design. Matched
 /// as names they selected the wrong objects or none, silently; the caller refuses the command.
-fn unevaluated_query(w: &Words, from: usize) -> Option<String> {
+fn unevaluated_query(w: &std::rc::Rc<Words>) -> Option<String> {
+    walk_words(w, 0, |e| {
+        let WordsEvent::Word(node, k) = e else { return Walk::Descend };
+        unevaluated_query_word(node, k)
+    })
+}
+
+/// [`unevaluated_query`] at word `k` of a command: its `[…]` command when that is not evaluated.
+fn unevaluated_query_word(w: &Words, k: usize) -> Walk<String> {
     const NEEDS_DESIGN: [&str; 3] = ["-filter", "-of_objects", "-regexp"];
-    for (k, t) in w.toks.iter().enumerate().skip(from) {
-        let Some(inner) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else { continue };
-        let Some(sub) = w.sub(k) else { continue };
+    {
+        let t = &w.toks[k];
+        let Some(inner) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else { return Walk::Descend };
+        let Some(sub) = w.sub(k) else { return Walk::Descend };
         let parts = &sub.toks;
-        let Some(cmd) = parts.first() else { continue };
+        let Some(cmd) = parts.first() else { return Walk::Descend };
         // ⛔ A COMMAND THIS READER DOES NOT KNOW is not a name. `[remove_from_collection [all_inputs]
         // {clk}]` (a synthesis tool's command, which the reference does not have either) was read as
         // a port called `remove_from_collection`: the delay went nowhere, and nothing said so.
@@ -2265,31 +2467,28 @@ fn unevaluated_query(w: &Words, from: usize) -> Option<String> {
         if cmd == "load_of" {
             let arg = parts.get(1).cloned().unwrap_or_default();
             let why = with_design(|d| d.load_of(&arg).err()).flatten().unwrap_or_else(|| "no library was given".into());
-            return Some(format!("[{}] (a library pin's capacitance, not evaluated: {why})", inner.trim()));
+            return Walk::Stop(format!("[{}] (a library pin's capacitance, not evaluated: {why})", inner.trim()));
         }
         if !known {
-            return Some(format!("[{}] (a command this reader does not evaluate)", inner.trim()));
+            return Walk::Stop(format!("[{}] (a command this reader does not evaluate)", inner.trim()));
         }
         // `check_path_divider`: an `-hsc` divider is ONE of the SDC dividers, or the query errors
         if cmd.starts_with("get_") {
             if let Some(v) = parts.iter().position(|p| p == "-hsc").map(|i| parts.get(i + 1).map_or("", String::as_str)) {
                 if !(v.chars().count() == 1 && "/@^#.|".contains(v)) {
-                    return Some(format!("[{}] (hierarchy separator must be one of '/@^#.|' (Error 342))", inner.trim()));
+                    return Walk::Stop(format!("[{}] (hierarchy separator must be one of '/@^#.|' (Error 342))", inner.trim()));
                 }
             }
         }
         if cmd.starts_with("get_") && parts.iter().any(|p| NEEDS_DESIGN.contains(&p.as_str())) {
             match with_design(|d| crate::sdc_query::eval(parts, d)) {
-                Some(Ok(_)) => continue,
-                Some(Err(why)) => return Some(format!("[{}] ({why})", inner.trim())),
-                None => return Some(format!("[{}] (needs the design)", inner.trim())),
+                Some(Ok(_)) => return Walk::Skip,
+                Some(Err(why)) => return Walk::Stop(format!("[{}] ({why})", inner.trim())),
+                None => return Walk::Stop(format!("[{}] (needs the design)", inner.trim())),
             }
         }
-        if let Some(q) = unevaluated_query(&sub, 1) {
-            return Some(q);
-        }
+        Walk::Descend
     }
-    None
 }
 
 /// The command substitutions Tcl runs in `line`, outermost first, in order: each `[...]` not in
@@ -2376,7 +2575,15 @@ fn evaluated_substitutions(cond: &str) -> Vec<String> {
 /// except as `expr` reads it ([`condition_stop`]). Only with a design in scope, as the
 /// reference always has one.
 fn filter_stop(line: &str) -> Option<String> {
-    for sub in command_substitutions(line) {
+    // each substitution, then the ones inside it, in order, from a stack of the levels being read
+    // (a nest as deep as an `append_to_collection` chain grows it never deepens the call stack)
+    let mut stack = vec![(command_substitutions(line), 0usize)];
+    while let Some((subs, next)) = stack.last_mut() {
+        let Some(sub) = subs.get(*next).cloned() else {
+            stack.pop();
+            continue;
+        };
+        *next += 1;
         let Some(inner) = sub.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else { continue };
         let parts = query_words(inner);
         if parts.first().is_some_and(|c| c.starts_with("get_")) && parts.iter().any(|p| p == "-filter" || p == "-of_objects") {
@@ -2391,9 +2598,7 @@ fn filter_stop(line: &str) -> Option<String> {
                 return Some(why);
             }
         }
-        if let Some(why) = filter_stop(inner) {
-            return Some(why);
-        }
+        stack.push((command_substitutions(inner), 0));
     }
     None
 }
@@ -2416,22 +2621,22 @@ fn filter_stop_error(why: &str, line: &str) -> SdcError {
 /// `set_input_delay` / `set_output_delay`, the one place it is read: elsewhere its words were
 /// taken as object names (`-from [remove_from_collection [all_inputs] clk]` cut paths from a port
 /// called `remove_from_collection`).
-fn misplaced_except(w: &Words) -> Option<String> {
-    // the words after each command word: `expand_abbreviations` changes only a command word and
-    // `-` options, never a `[…]` word, so its parse is the one this reads
-    fn find(w: &Words) -> Option<String> {
-        w.toks.iter().enumerate().skip(1).find_map(|(k, t)| {
-            let inner = t.strip_prefix('[').and_then(|s| s.strip_suffix(']'))?;
-            if all_ports_except(t).is_some() {
-                return Some(format!("[{}] (an every-port-but collection, read only as the ports of set_input_delay / set_output_delay)", inner.trim()));
-            }
-            find(&*w.sub(k)?)
-        })
-    }
+fn misplaced_except(w: &std::rc::Rc<Words>) -> Option<String> {
     if matches!(w.toks.first()?.as_str(), "set_input_delay" | "set_output_delay") {
         return None;
     }
-    find(w)
+    // the words after each command word: `expand_abbreviations` changes only a command word and
+    // `-` options, never a `[…]` word, so its parse is the one this reads
+    walk_words(w, 1, |e| {
+        let WordsEvent::Word(node, k) = e else { return Walk::Descend };
+        let t = &node.toks[k];
+        match t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            Some(inner) if all_ports_except(t).is_some() => {
+                Walk::Stop(format!("[{}] (an every-port-but collection, read only as the ports of set_input_delay / set_output_delay)", inner.trim()))
+            }
+            _ => Walk::Descend,
+        }
+    })
 }
 
 /// The clocks `patterns` name, as `get_clocks` matches them (`*`, `?`; an exact name always) in
@@ -2485,7 +2690,15 @@ fn clock_groups_ignored_words(toks: &[String]) -> Vec<String> {
 /// (`all_inputs -edge_triggered`, `set_driving_cell -clock`, `get_ports -hierarchical`:
 /// [`crate::sdc_flags::STANDARD_ONLY`]) are valid SDC and are accepted. A command whose parse
 /// passes unknown options on ([`PASSES_UNKNOWN`]), or that this table does not list, is not judged.
-fn unknown_option(w: &Words) -> Option<String> {
+fn unknown_option(w: &std::rc::Rc<Words>) -> Option<String> {
+    walk_words(w, 1, |e| match e {
+        WordsEvent::Enter(node) => unknown_option_here(node).map_or(Walk::Descend, Walk::Stop),
+        WordsEvent::Word(..) => Walk::Descend,
+    })
+}
+
+/// [`unknown_option`] in one command's own words.
+fn unknown_option_here(w: &Words) -> Option<String> {
     use crate::sdc_flags::PASSES_UNKNOWN;
     let toks = &w.toks;
     let is_option = |t: &str| t.len() >= 2 && t.starts_with('-') && t[1..].starts_with(|c: char| c.is_ascii_alphabetic());
@@ -2520,41 +2733,45 @@ fn unknown_option(w: &Words) -> Option<String> {
             k += 1;
         }
     }
-    (1..toks.len()).find_map(|k| unknown_option(&*w.sub(k)?))
+    None
 }
 
 /// The reference-timer extensions `toks` uses, at any depth of `[...]`: the command itself when no
 /// SDC version declares it, and each option of it no SDC version declares.
-fn extensions_in(w: &Words) -> Vec<String> {
+fn extensions_in(w: &std::rc::Rc<Words>) -> Vec<String> {
     let mut out = Vec::new();
-    let Some(cmd) = w.toks.first() else { return out };
-    if crate::sdc_flags::EXTENSION_COMMANDS.contains(&cmd.as_str()) {
-        out.push(cmd.clone());
-    }
-    for (k, t) in w.toks.iter().enumerate().skip(1) {
-        if crate::sdc_flags::EXTENSION_OPTIONS.iter().any(|(c, o)| c == cmd && o == t) {
-            out.push(format!("{cmd} {t}"));
+    walk_words::<()>(w, 1, |e| {
+        match e {
+            WordsEvent::Enter(node) => {
+                if let Some(cmd) = node.toks.first().filter(|c| crate::sdc_flags::EXTENSION_COMMANDS.contains(&c.as_str())) {
+                    out.push(cmd.clone());
+                }
+            }
+            WordsEvent::Word(node, k) => {
+                let (cmd, t) = (&node.toks[0], &node.toks[k]);
+                if crate::sdc_flags::EXTENSION_OPTIONS.iter().any(|(c, o)| c == cmd && o == t) {
+                    out.push(format!("{cmd} {t}"));
+                }
+            }
         }
-        if let Some(sub) = w.sub(k) {
-            out.extend(extensions_in(&sub));
-        }
-    }
+        Walk::Descend
+    });
     out
 }
 
 /// Each SDC option in `toks` (at any depth of `[...]`) that no consumer here applies
 /// ([`crate::sdc_flags::KEPT_OPTIONS`]), as `command -option`, in the order written.
-fn kept_options_in(w: &Words) -> Vec<String> {
+fn kept_options_in(w: &std::rc::Rc<Words>) -> Vec<String> {
     let mut out = Vec::new();
-    let Some(cmd) = w.toks.first() else { return out };
-    for (k, t) in w.toks.iter().enumerate().skip(1) {
-        if crate::sdc_flags::KEPT_OPTIONS.iter().any(|(c, o)| c == cmd && o == t) {
-            out.push(format!("{cmd} {t}"));
+    walk_words::<()>(w, 1, |e| {
+        if let WordsEvent::Word(node, k) = e {
+            let (cmd, t) = (&node.toks[0], &node.toks[k]);
+            if crate::sdc_flags::KEPT_OPTIONS.iter().any(|(c, o)| c == cmd && o == t) {
+                out.push(format!("{cmd} {t}"));
+            }
         }
-        if let Some(sub) = w.sub(k) {
-            out.extend(kept_options_in(&sub));
-        }
-    }
+        Walk::Descend
+    });
     out
 }
 
@@ -2563,7 +2780,15 @@ fn kept_options_in(w: &Words) -> Vec<String> {
 /// `all_registers` options only (Error 564, "positional arguments not supported"; SDC gives
 /// `all_outputs` the options `-clock`, `-level_sensitive` and `-edge_triggered`, which the
 /// reference timer's lacks). `all_inputs` ignores a stray word, as the reference does.
-fn argument_fault(w: &Words) -> Option<String> {
+fn argument_fault(w: &std::rc::Rc<Words>) -> Option<String> {
+    walk_words(w, 1, |e| match e {
+        WordsEvent::Enter(node) => argument_fault_here(node).map_or(Walk::Descend, Walk::Stop),
+        WordsEvent::Word(..) => Walk::Descend,
+    })
+}
+
+/// [`argument_fault`] in one command's own words.
+fn argument_fault_here(w: &Words) -> Option<String> {
     let toks = &w.toks;
     let cmd = toks.first()?.as_str();
     let fault = match cmd {
@@ -2589,7 +2814,7 @@ fn argument_fault(w: &Words) -> Option<String> {
     if fault {
         return Some(format!("`{}`: {cmd} takes no positional argument{}", toks.join(" "), if cmd == "all_clocks" { " or option" } else { "" }));
     }
-    (1..toks.len()).find_map(|k| argument_fault(&*w.sub(k)?))
+    None
 }
 
 /// Why the reference's `set_clock_uncertainty` fails on these arguments, in the order it checks:
@@ -2630,7 +2855,45 @@ fn clock_uncertainty_fault(with: &[(&str, &String)], flags: &[String], pos: &[&S
 /// gives `[0]` back as written). `{*}` expansion and variables (substituted before this runs) are
 /// not faults.
 fn word_fault(line: &str) -> Option<String> {
-    let cs: Vec<char> = line.chars().collect();
+    // Word by word, each word's `[...]` substitutions checked before the next word, from a stack
+    // of the texts being read: a nest as deep as an `append_to_collection` chain grows it never
+    // deepens the call stack.
+    struct Text {
+        cs: Vec<char>,
+        at: usize,
+        subs: std::collections::VecDeque<String>,
+    }
+    let text = |t: &str| Text { cs: t.chars().collect(), at: 0, subs: Default::default() };
+    let mut stack = vec![text(line)];
+    while let Some(top) = stack.last_mut() {
+        if let Some(sub) = top.subs.pop_front() {
+            stack.push(text(&sub));
+            continue;
+        }
+        match word_fault_word(&top.cs, top.at) {
+            WordStep::End => {
+                stack.pop();
+            }
+            WordStep::Fault(f) => return Some(f),
+            WordStep::Word { next, subs } => {
+                top.at = next;
+                top.subs = subs.into();
+            }
+        }
+    }
+    None
+}
+
+/// What [`word_fault_word`] found at a word.
+enum WordStep {
+    End,
+    Fault(String),
+    Word { next: usize, subs: Vec<String> },
+}
+
+/// One word of [`word_fault`]'s text from `i`: its fault, or where the next word starts and the
+/// `[...]` substitutions in it to check.
+fn word_fault_word(cs: &[char], mut i: usize) -> WordStep {
     // the end of a `[...]` group starting at `i` (the index past its `]`), nesting- and brace-aware
     let close_bracket = |mut i: usize| -> usize {
         let (mut depth, mut brace) = (0i32, 0i32);
@@ -2653,18 +2916,17 @@ fn word_fault(line: &str) -> Option<String> {
         cs.len()
     };
     let is_index = |inner: &str| !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit() || c == ':');
-    let mut i = 0;
-    while i < cs.len() {
+    {
         while i < cs.len() && cs[i].is_whitespace() {
             i += 1;
         }
         if i >= cs.len() || cs[i] == '#' {
-            break; // the tokenizer's trailing comment
+            return WordStep::End; // the tokenizer's trailing comment
         }
         let start = i;
         if cs[i..].starts_with(&['{', '*', '}']) {
-            i += 3; // `{*}` expansion: the word that follows is an ordinary word
-            continue;
+            // `{*}` expansion: the word that follows is an ordinary word
+            return WordStep::Word { next: i + 3, subs: Vec::new() };
         }
         if cs[i] == '{' {
             let mut depth = 0i32;
@@ -2685,15 +2947,15 @@ fn word_fault(line: &str) -> Option<String> {
             }
             let word: String = cs[start..i.min(cs.len())].iter().collect();
             if i < cs.len() && !cs[i].is_whitespace() {
-                return Some(format!("`{word}…`: extra characters after a close-brace (a Tcl error)"));
+                return WordStep::Fault(format!("`{word}…`: extra characters after a close-brace (a Tcl error)"));
             }
             // an unclosed brace (`… ignored {` at the end of a line) is the word `{` alone, and the
             // last character may be any character: strip by character, never by byte offset
             let inner = word.strip_prefix('{').map_or(word.as_str(), |w| w.strip_suffix('}').unwrap_or(w));
             if inner.split_whitespace().any(|e| e.starts_with('[') && e[1..].starts_with(|c: char| c.is_ascii_alphabetic())) {
-                return Some(format!("`{word}`: braces stop substitution, so this is the literal names {:?}, not a query", inner.split_whitespace().collect::<Vec<_>>()));
+                return WordStep::Fault(format!("`{word}`: braces stop substitution, so this is the literal names {:?}, not a query", inner.split_whitespace().collect::<Vec<_>>()));
             }
-            continue;
+            return WordStep::Word { next: i, subs: Vec::new() };
         }
         // a quoted or bare word: count its parts
         let quoted = cs[i] == '"';
@@ -2731,20 +2993,15 @@ fn word_fault(line: &str) -> Option<String> {
         }
         let word: String = cs[start..i.min(cs.len())].iter().collect();
         if quoted && i < cs.len() && !cs[i].is_whitespace() {
-            return Some(format!("`{word}…`: extra characters after a close-quote (a Tcl error)"));
+            return WordStep::Fault(format!("`{word}…`: extra characters after a close-quote (a Tcl error)"));
         }
         if !subs.is_empty() && (subs.len() > 1 || text) {
-            return Some(format!(
+            return WordStep::Fault(format!(
                 "`{word}`: a word joining a [command] to other text is that text concatenated (a string), not the command's objects"
             ));
         }
-        for s in &subs {
-            if let Some(f) = word_fault(s) {
-                return Some(f);
-            }
-        }
+        WordStep::Word { next: i, subs }
     }
-    None
 }
 
 /// The commands an object list or a value may be written with, which this reader evaluates.
@@ -3655,32 +3912,72 @@ fn trailing_obj(toks: &[String], valued_flags: &[&str]) -> Option<String> {
 /// What an object list names, each as `(is_clock, name)`: `get_clocks` / `all_clocks` name clocks,
 /// `get_pins` / `get_ports` pins, and a bare name is a clock when a clock has that name.
 fn object_targets(o: &Objects, clocks: &[SdcClock], out: &mut std::collections::HashSet<(bool, String)>) {
-    if !o.items.is_empty() {
-        for i in &o.items {
-            object_targets(i, clocks, out);
+    // the innermost lists' objects, from a stack (no call per level of a deep nest)
+    let mut stack = vec![o];
+    while let Some(o) = stack.pop() {
+        if !o.items.is_empty() {
+            stack.extend(o.items.iter());
+            continue;
         }
-        return;
-    }
-    for n in &o.names {
-        let clock = match o.accessor.as_str() {
-            "get_clocks" | "all_clocks" => true,
-            "get_pins" | "get_ports" => false,
-            _ => clocks.iter().any(|c| &c.name == n),
-        };
-        out.insert((clock, n.clone()));
+        for n in &o.names {
+            let clock = match o.accessor.as_str() {
+                "get_clocks" | "all_clocks" => true,
+                "get_pins" | "get_ports" => false,
+                _ => clocks.iter().any(|c| &c.name == n),
+            };
+            out.insert((clock, n.clone()));
+        }
     }
 }
 
 /// `o` without the objects in `targets` (an element of a `[list …]` left empty is dropped).
 fn drop_targets(o: &mut Objects, targets: &std::collections::HashSet<(bool, String)>, clocks: &[SdcClock]) {
-    if !o.items.is_empty() {
-        for i in &mut o.items {
-            drop_targets(i, targets, clocks);
-        }
-        o.items.retain(|i| !i.names.is_empty());
-        o.names = o.items.iter().flat_map(|i| i.names.iter().cloned()).collect();
+    if o.items.is_empty() {
+        drop_target_names(o, targets, clocks);
         return;
     }
+    // Each level after its elements, from a stack of the levels taken apart (no call per level of
+    // a deep nest): a level's elements are put back without the empty ones, and its names are
+    // theirs.
+    struct Level {
+        node: Objects,
+        rest: std::vec::IntoIter<Objects>,
+        done: Vec<Objects>,
+    }
+    let items = std::mem::take(&mut o.items);
+    let mut stack = vec![Level { node: Objects::default(), rest: items.into_iter(), done: Vec::new() }];
+    loop {
+        let top = stack.last_mut().expect("the level being read");
+        if let Some(mut c) = top.rest.next() {
+            if c.items.is_empty() {
+                drop_target_names(&mut c, targets, clocks);
+                top.done.push(c);
+            } else {
+                let items = std::mem::take(&mut c.items);
+                stack.push(Level { node: c, rest: items.into_iter(), done: Vec::new() });
+            }
+            continue;
+        }
+        let level = stack.pop().expect("the level just read");
+        let mut items = level.done;
+        items.retain(|i| !i.names.is_empty());
+        let names = items.iter().flat_map(|i| i.names.iter().cloned()).collect();
+        let mut node = level.node;
+        node.items = items;
+        node.names = names;
+        match stack.last_mut() {
+            Some(outer) => outer.done.push(node),
+            None => {
+                o.items = std::mem::take(&mut node.items);
+                o.names = std::mem::take(&mut node.names);
+                return;
+            }
+        }
+    }
+}
+
+/// [`drop_targets`] for a list with no elements: its names not in `targets`.
+fn drop_target_names(o: &mut Objects, targets: &std::collections::HashSet<(bool, String)>, clocks: &[SdcClock]) {
     let acc = o.accessor.clone();
     o.names.retain(|n| {
         let mut one = std::collections::HashSet::new();
@@ -3961,7 +4258,7 @@ impl Sdc {
                 continue;
             }
             // the command's words, each `[…]` in them parsed once for every check below
-            let words = Words::new(toks.clone());
+            let words = std::rc::Rc::new(Words::new(toks.clone()));
             sdc.extensions.extend(extensions_in(&words).into_iter().filter(|e| !sdc_spelling || *e != toks[0]));
             // A clock made INSIDE another command (`set_input_delay -clock [create_clock …] …`):
             // Tcl runs the substitution first, and the reference's `create_clock` returns nothing,
@@ -4017,7 +4314,7 @@ impl Sdc {
             // An object query this reader cannot evaluate: the command is NOT applied, and says
             // so (a `set` only stores the text; it is checked where the variable is used).
             if toks[0] != "set" {
-                if let Some(q) = unevaluated_query(&words, 0).or_else(|| misplaced_except(&words)) {
+                if let Some(q) = unevaluated_query(&words).or_else(|| misplaced_except(&words)) {
                     sdc.rejected.push(format!("{}: {q} not evaluated; not applied", toks[0]));
                     // a command no timer consults (`set_dont_touch [get_designs …]`) is listed as
                     // not applied, not with the queries every consumer refuses the file on
@@ -7465,6 +7762,30 @@ mod nesting_tests {
         assert_eq!(again.sub(1).map(|s| s.toks.clone()), Some(expand_abbreviations(tokenize("get_ports -hier a*"))));
     }
 
+    /// F2 (fuzz, stack overflow): an `append_to_collection` chain nests its collection one level
+    /// per append, and every walk of it made a call per level, so a long chain overflowed the
+    /// stack (a test thread's 2 MB in a debug build at 800). The reference has no such command;
+    /// a Tcl list value it builds holds no nesting to recurse on. Read, written back, cloned and
+    /// compared here on a test thread's own stack, with every port named once.
+    #[test]
+    fn a_collection_grown_1500_times_is_read_without_overflowing_the_stack() {
+        let n = 1500;
+        let mut text = String::from("create_clock -name c -period 1 [get_ports clk]\n");
+        for i in 0..n {
+            text.push_str(&format!("append_to_collection B [get_ports a{i}]\n"));
+        }
+        text.push_str("set_false_path -from $B\ncurrent_instance u1\nset_false_path -to $B\n");
+        let s = Sdc::parse(&text).expect("a grown collection reads");
+        assert_eq!(s.exceptions[0].from.len(), n);
+        let from = &s.exceptions[0].args[0].1;
+        assert_eq!(from.names.len(), n);
+        let copy = from.clone();
+        assert!(copy == *from, "a clone is equal");
+        let written = s.write(&crate::sdc_write::WriteOpts::default());
+        let opens = written.text.lines().find(|l| l.starts_with("set_false_path -from")).map(|l| l.matches("[list").count());
+        assert_eq!(opens, Some(n - 1), "written back nested as read");
+    }
+
     /// The fuzz finding, minimised: a proc that calls itself, growing a collection each call, to
     /// the 64-call limit. Over 30 s in the fuzz build (0.25 s release) before; the read still ends
     /// in the recursive-proc error.
@@ -7482,19 +7803,10 @@ mod nesting_tests {
     /// loop?)"; inside one proc call 984/985. `set`, `puts`, `get_ports` and a file's own proc run
     /// to 1245 and fail at 1246 with "too many nested compilations"; in a proc 1244/1245.
     ///
-    /// Run on a 64 MB stack: reading a nest this deep recurses once per level, more than a test
-    /// thread's 2 MB holds in a debug build.
+    /// On a test thread's own 2 MB stack: every level is read from a work list, never by a call
+    /// per level, so the deepest nest the reference reads is read here too (F2: it overflowed).
     #[test]
     fn nesting_past_the_reference_s_limit_stops_the_read() {
-        std::thread::Builder::new()
-            .stack_size(64 << 20)
-            .spawn(nesting_limits)
-            .expect("spawn a test thread")
-            .join()
-            .expect("the limit checks hold");
-    }
-
-    fn nesting_limits() {
         let fp = |d: usize| format!("set_false_path -from {}\n", nest(d));
         assert!(Sdc::parse(&fp(MAX_CONSTRAINT_NESTING)).is_ok());
         let e = Sdc::parse(&fp(MAX_CONSTRAINT_NESTING + 1)).expect_err("986 levels");

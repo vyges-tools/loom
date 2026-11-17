@@ -289,73 +289,99 @@ pub(super) fn dict_statement(raw: &str, vars: &HashMap<String, String>) -> Diale
 /// is left as text, as the reader always has. Inner substitutions are answered first, as Tcl
 /// evaluates them. `Err` when a substitution here cannot be answered: the command is refused.
 pub(super) fn subst_values(line: &str, vars: &HashMap<String, String>, procs: &HashMap<String, TclProc>, opts: &ReadOpts, depth: usize) -> Result<String, String> {
+    // Level by level from a stack of the `[...]` texts being read: a substitution's own
+    // substitutions are answered first and its text (or its value, for one answered here) put in
+    // its place, without a call per level of a nest.
+    struct Level {
+        cs: Vec<char>,
+        i: usize,
+        brace: i32,
+        out: String,
+        /// The command when this level is one answered here (`dict`, a proc, the tool name).
+        ours: Option<String>,
+    }
+    let start = |text: &str, ours: Option<String>| Level { cs: text.chars().collect(), i: 0, brace: 0, out: String::with_capacity(text.len()), ours };
     if !line.contains('[') {
         return Ok(line.to_string());
     }
-    let cs: Vec<char> = line.chars().collect();
-    let mut out = String::with_capacity(line.len());
-    let (mut i, mut brace) = (0usize, 0i32);
-    while i < cs.len() {
-        let c = cs[i];
-        match c {
-            '\\' => {
-                out.extend(cs[i..(i + 2).min(cs.len())].iter());
-                i += 2;
-                continue;
-            }
-            '{' => brace += 1,
-            '}' => brace = (brace - 1).max(0),
-            '[' if brace == 0 => {
-                // the matching `]`
-                let (mut d, mut j) = (0i32, i);
-                let mut b = 0i32;
-                while j < cs.len() {
-                    match cs[j] {
-                        '\\' => j += 1,
-                        '{' => b += 1,
-                        '}' => b -= 1,
-                        '[' if b == 0 => d += 1,
-                        ']' if b == 0 => {
-                            d -= 1;
-                            if d == 0 {
-                                break;
+    let mut stack = vec![start(line, None)];
+    loop {
+        let top = stack.last_mut().expect("the level being read");
+        let mut nested = None;
+        while top.i < top.cs.len() {
+            let cs = &top.cs;
+            let i = top.i;
+            let c = cs[i];
+            match c {
+                '\\' => {
+                    top.out.extend(cs[i..(i + 2).min(cs.len())].iter());
+                    top.i += 2;
+                    continue;
+                }
+                '{' => top.brace += 1,
+                '}' => top.brace = (top.brace - 1).max(0),
+                '[' if top.brace == 0 => {
+                    // the matching `]`
+                    let (mut d, mut j) = (0i32, i);
+                    let mut b = 0i32;
+                    while j < cs.len() {
+                        match cs[j] {
+                            '\\' => j += 1,
+                            '{' => b += 1,
+                            '}' => b -= 1,
+                            '[' if b == 0 => d += 1,
+                            ']' if b == 0 => {
+                                d -= 1;
+                                if d == 0 {
+                                    break;
+                                }
                             }
+                            _ => {}
                         }
-                        _ => {}
+                        j += 1;
                     }
-                    j += 1;
+                    if j >= cs.len() {
+                        let rest: String = cs[i..].iter().collect();
+                        top.out.push_str(&rest);
+                        top.i = cs.len();
+                        break;
+                    }
+                    let inner: String = cs[i + 1..j].iter().collect();
+                    let head = inner.split_whitespace().next().unwrap_or("").to_string();
+                    let ours = head == "dict" || procs.contains_key(&head) || (head == "get_app_var" && inner.contains(TOOL_NAME_VAR));
+                    top.i = j + 1;
+                    nested = Some((inner, ours.then_some(head)));
+                    break;
                 }
-                if j >= cs.len() {
-                    out.extend(cs[i..].iter());
-                    return Ok(out);
-                }
-                let inner: String = cs[i + 1..j].iter().collect();
-                let head = inner.split_whitespace().next().unwrap_or("");
-                let ours = head == "dict" || procs.contains_key(head) || (head == "get_app_var" && inner.contains(TOOL_NAME_VAR));
-                if ours {
-                    let inner = subst_values(&inner, vars, procs, opts, depth)?;
-                    let words = tcl_words(&inner, vars);
-                    let value = match head {
-                        "dict" => dict_value(&words[1..])?,
-                        "get_app_var" => vars.get(TOOL_NAME_VAR).cloned().unwrap_or_else(|| TOOL_NAME_DEFAULT.into()),
-                        name => proc_value(name, &words[1..], vars, procs, opts, depth + 1)?,
-                    };
-                    out.push_str(&value_word(&value));
-                } else {
-                    // not ours (`[get_ports …]`): kept, with the substitutions inside it answered
-                    out.push('[');
-                    out.push_str(&subst_values(&inner, vars, procs, opts, depth)?);
-                    out.push(']');
-                }
-                i = j + 1;
-                continue;
+                _ => {}
             }
-            _ => {}
+            top.out.push(c);
+            top.i += 1;
         }
-        out.push(c);
-        i += 1;
+        if let Some((inner, ours)) = nested {
+            stack.push(start(&inner, ours));
+            continue;
+        }
+        let done = stack.pop().expect("the level just read");
+        let Some(outer) = stack.last_mut() else { return Ok(done.out) };
+        match done.ours {
+            Some(head) => {
+                let words = tcl_words(&done.out, vars);
+                let value = match head.as_str() {
+                    "dict" => dict_value(&words[1..])?,
+                    "get_app_var" => vars.get(TOOL_NAME_VAR).cloned().unwrap_or_else(|| TOOL_NAME_DEFAULT.into()),
+                    name => proc_value(name, &words[1..], vars, procs, opts, depth + 1)?,
+                };
+                outer.out.push_str(&value_word(&value));
+            }
+            // not ours (`[get_ports …]`): kept, with the substitutions inside it answered
+            None => {
+                outer.out.push('[');
+                outer.out.push_str(&done.out);
+                outer.out.push(']');
+            }
+        }
     }
-    Ok(out)
 }
 
 /// A substituted value as one word of the command it lands in. A COLLECTION is held as the query

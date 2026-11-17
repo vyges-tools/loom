@@ -82,6 +82,30 @@ fn sentinel_accessor(name: &str) -> Option<&'static str> {
 /// An object list as written: `[get_pins -hierarchical {a/b c/d}]`, `[all_inputs -no_clocks]`,
 /// `[list [get_ports {a}] [get_pins {r/CK}]]`, `[current_design]`, or a bare brace list.
 pub(crate) fn objects(o: &Objects) -> Option<String> {
+    // A `[list …]` / `[concat …]` with elements is its elements written in order, built from a
+    // stack of the levels being written: a nest as deep as an `append_to_collection` chain grows
+    // it is written without a call per level.
+    let nested = |o: &Objects| matches!(o.accessor.as_str(), "list" | "concat") && !o.items.is_empty();
+    let mut stack: Vec<(&Objects, usize, Vec<String>)> = vec![(o, 0, Vec::new())];
+    loop {
+        let (node, next, _) = stack.last_mut()?;
+        if nested(node) && *next < node.items.len() {
+            let child = &node.items[*next];
+            *next += 1;
+            stack.push((child, 0, Vec::new()));
+            continue;
+        }
+        let (node, _, parts) = stack.pop()?;
+        let text = if nested(node) { format!("[{} {}]", node.accessor, parts.join(" ")) } else { objects_level(node)? };
+        match stack.last_mut() {
+            Some((_, _, outer)) => outer.push(text),
+            None => return Some(text),
+        }
+    }
+}
+
+/// [`objects`] for an object list that is not a `[list …]` / `[concat …]` of elements.
+fn objects_level(o: &Objects) -> Option<String> {
     let opts = || -> String {
         let mut t = String::new();
         for f in &o.flags {
@@ -93,10 +117,6 @@ pub(crate) fn objects(o: &Objects) -> Option<String> {
         t
     };
     match o.accessor.as_str() {
-        "list" | "concat" if !o.items.is_empty() => {
-            let inner: Option<Vec<String>> = o.items.iter().map(objects).collect();
-            Some(format!("[{} {}]", o.accessor, inner?.join(" ")))
-        }
         "current_design" => Some("[current_design]".into()),
         // `[all_clocks]` is kept as the clocks it named when its command ran
         "all_clocks" => named("get_clocks", &o.names),

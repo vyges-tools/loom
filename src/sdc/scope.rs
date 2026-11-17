@@ -112,44 +112,103 @@ fn scoped_objects(w: &str, scope: &str, clocks: &[String]) -> Result<String, Str
 /// a `list` / `concat` is read element by element; any other query is kept as written (ports and
 /// clocks are not scoped), its own nested queries read under the scope.
 fn query(w: &str, scope: &str, clocks: &[String]) -> Result<String, String> {
+    // Read from a stack of the queries being read: a query nested in another is read where it
+    // stands and its text put in the outer one's place, without a call per level (a nest as deep
+    // as an `append_to_collection` chain grows it never deepens the call stack).
+    let mut stack = match query_start(w, scope)? {
+        QueryStart::Done(s) => return Ok(s),
+        QueryStart::Read(q) => vec![q],
+    };
+    loop {
+        let f = stack.last_mut().expect("the query being read");
+        let mut nested = None;
+        while f.k < f.toks.len() {
+            let t = &f.toks[f.k];
+            if t.starts_with('-') && t.len() > 1 && t.parse::<f64>().is_err() {
+                f.out.push(t.clone());
+                if f.keys.contains(&t.as_str()) {
+                    if let Some(v) = f.toks.get(f.k + 1) {
+                        if v.starts_with('[') {
+                            nested = Some((v.clone(), 2));
+                            break;
+                        }
+                        let v = brace_word(v);
+                        f.out.push(v);
+                        f.k += 2;
+                        continue;
+                    }
+                }
+                f.k += 1;
+                continue;
+            }
+            if t.starts_with('[') {
+                nested = Some((t.clone(), 1));
+                break;
+            }
+            let item = if f.scoped {
+                let names: Vec<String> = t.split_whitespace().map(|n| format!("{scope}/{n}")).collect();
+                brace_word(&names.join(" "))
+            } else if f.q == "list" || f.q == "concat" {
+                scoped_objects(t, scope, clocks)?
+            } else {
+                brace_word(t)
+            };
+            f.out.push(item);
+            f.k += 1;
+        }
+        let text = match nested {
+            Some((n, step)) => {
+                f.step = step;
+                match query_start(&n, scope)? {
+                    QueryStart::Done(s) => s,
+                    QueryStart::Read(q) => {
+                        stack.push(q);
+                        continue;
+                    }
+                }
+            }
+            None => {
+                let done = stack.pop().expect("the query just read");
+                let text = format!("[{}]", done.out.join(" "));
+                if stack.is_empty() {
+                    return Ok(text);
+                }
+                text
+            }
+        };
+        let outer = stack.last_mut().expect("the query the nested one stands in");
+        outer.out.push(text);
+        outer.k += outer.step;
+    }
+}
+
+/// A query of [`query`] being read.
+struct QueryLevel {
+    toks: Vec<String>,
+    q: String,
+    scoped: bool,
+    keys: Vec<&'static str>,
+    out: Vec<String>,
+    k: usize,
+    /// How far past the nested query being read its word is (a key's value: 2).
+    step: usize,
+}
+
+enum QueryStart {
+    Done(String),
+    Read(QueryLevel),
+}
+
+fn query_start(w: &str, scope: &str) -> Result<QueryStart, String> {
     let inner = w.strip_prefix('[').and_then(|i| i.strip_suffix(']')).unwrap_or(w);
     let toks = tokenize(inner.trim());
-    let Some(q) = toks.first().cloned() else { return Ok(w.to_string()) };
+    let Some(q) = toks.first().cloned() else { return Ok(QueryStart::Done(w.to_string())) };
     let scoped = matches!(q.as_str(), "get_pins" | "get_cells" | "get_nets");
     if scoped && toks.iter().any(|t| t == "-hierarchical" || t == "-hier") {
         return Err(format!("`{q} -hierarchical` under current_instance {scope}: a match from every level below it is not modelled"));
     }
     let keys = crate::sdc_flags::keys(&q);
-    let mut out = vec![q.clone()];
-    let mut k = 1;
-    while k < toks.len() {
-        let t = &toks[k];
-        if t.starts_with('-') && t.len() > 1 && t.parse::<f64>().is_err() {
-            out.push(t.clone());
-            if keys.contains(&t.as_str()) {
-                if let Some(v) = toks.get(k + 1) {
-                    out.push(if v.starts_with('[') { query(v, scope, clocks)? } else { brace_word(v) });
-                    k += 2;
-                    continue;
-                }
-            }
-            k += 1;
-            continue;
-        }
-        let item = if t.starts_with('[') {
-            query(t, scope, clocks)?
-        } else if scoped {
-            let names: Vec<String> = t.split_whitespace().map(|n| format!("{scope}/{n}")).collect();
-            brace_word(&names.join(" "))
-        } else if q == "list" || q == "concat" {
-            scoped_objects(t, scope, clocks)?
-        } else {
-            brace_word(t)
-        };
-        out.push(item);
-        k += 1;
-    }
-    Ok(format!("[{}]", out.join(" ")))
+    Ok(QueryStart::Read(QueryLevel { toks, q: q.clone(), scoped, keys, out: vec![q], k: 1, step: 1 }))
 }
 
 #[cfg(test)]
