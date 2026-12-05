@@ -34,6 +34,10 @@ fn dump_grid_for_odb_compare() {
             l.num_masks.unwrap_or(1)
         );
     }
+    for name in &lef.layer_order {
+        let t = lef.layers[name].layer_type.as_deref().unwrap_or("NONE");
+        println!("DUMP Y {name} {t}");
+    }
     for s in lef.sites.values() {
         let class = match s.class {
             Some(SiteClass::Core) => "CORE",

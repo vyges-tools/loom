@@ -52,6 +52,8 @@ pub struct Layer {
     pub lef58_type: Option<String>,
     /// `MASK n`: how many masks (colours) the layer is split over (odb `setNumMasks`).
     pub num_masks: Option<u32>,
+    /// `TYPE` as written, upper case (ROUTING, CUT, MASTERSLICE, OVERLAP, IMPLANT, ...).
+    pub layer_type: Option<String>,
 }
 
 /// A layer's preferred routing direction (LEF `DIRECTION`).
@@ -379,6 +381,8 @@ pub struct Lef {
     /// so consumers that index by stack position (e.g. an OpenRCX captable's
     /// `Metal N`) map correctly even when names don't sort (metal2 vs metal10).
     pub routing_order: Vec<String>,
+    /// Every layer in LEF declaration order (the whole stack: wells, cuts, metals, ...).
+    pub layer_order: Vec<String>,
     /// layer → default routing width (um) — projection of `layers`.
     pub widths: BTreeMap<String, f64>,
     /// layer → metal thickness (um) — projection of `layers`.
@@ -433,7 +437,10 @@ fn apply_layer_stmt(stmt: &[String], l: &mut Layer) {
                 l.thickness_um = v;
             }
         }
-        ["TYPE", "ROUTING"] => l.routing = true,
+        ["TYPE", kind] => {
+            l.routing = *kind == "ROUTING";
+            l.layer_type = Some(kind.to_string());
+        }
         ["RESISTANCE", "RPERSQ", v] => {
             if let Some(x) = num(v) {
                 l.rpersq = x;
@@ -591,6 +598,7 @@ impl Lef {
     pub fn parse(text: &str) -> Result<Lef, LefError> {
         let mut layers: BTreeMap<String, Layer> = BTreeMap::new();
         let mut routing_order: Vec<String> = Vec::new();
+        let mut layer_order: Vec<String> = Vec::new();
         let mut cur: Option<(String, Layer)> = None;
         let mut macros: BTreeMap<String, Macro> = BTreeMap::new();
         // Macro-section state. While inside a MACRO we must NOT treat its inner
@@ -900,11 +908,15 @@ impl Lef {
                     stmt.clear();
                     in_quote = false;
                     if let Some((n, mut l)) = cur.take() {
-                        l.apply_lef58_pitch();
-                        if l.routing {
-                            routing_order.push(n.clone());
+                        // odb ignores a LAYER whose name it already has (ODB-0180): the first stands
+                        if !layers.contains_key(&n) {
+                            l.apply_lef58_pitch();
+                            if l.routing {
+                                routing_order.push(n.clone());
+                            }
+                            layer_order.push(n.clone());
+                            layers.insert(n, l);
                         }
-                        layers.insert(n, l);
                     }
                 }
                 rest => {
@@ -950,6 +962,7 @@ impl Lef {
             layers,
             macros,
             routing_order,
+            layer_order,
             widths,
             thicknesses,
             vias,
@@ -1400,6 +1413,22 @@ mod reference_rule_tests {
         assert!(lay("").has_routing_level());
         let cut = Lef::parse("LAYER V\n  TYPE CUT ;\nEND V\n").unwrap();
         assert!(!cut.layers["V"].has_routing_level(), "a cut layer has none");
+    }
+
+    /// Rule: every layer keeps its TYPE, and the stack keeps declaration order, wells and cuts
+    /// included (odb lists tech layers in that order).
+    #[test]
+    fn the_whole_stack_keeps_type_and_order() {
+        let l = Lef::parse("LAYER nwell\n  TYPE MASTERSLICE ;\nEND nwell\nLAYER met1\n  TYPE ROUTING ;\nEND met1\n\
+            LAYER via\n  TYPE CUT ;\nEND via\nLAYER met2\n  TYPE ROUTING ;\nEND met2\n").unwrap();
+        assert_eq!(l.layer_order, ["nwell", "met1", "via", "met2"]);
+        assert_eq!(l.routing_order, ["met1", "met2"]);
+        assert_eq!(l.layers["nwell"].layer_type.as_deref(), Some("MASTERSLICE"));
+        assert_eq!(l.layers["via"].layer_type.as_deref(), Some("CUT"));
+        assert!(!l.layers["via"].routing && l.layers["met1"].routing);
+        // odb ignores a repeated LAYER (ODB-0180): the first definition stands, listed once
+        let d = Lef::parse("LAYER m\n  TYPE ROUTING ;\n  WIDTH 1 ;\nEND m\nLAYER m\n  TYPE ROUTING ;\n  WIDTH 2 ;\nEND m\n").unwrap();
+        assert_eq!((d.layer_order.len(), d.routing_order.len(), d.layers["m"].width_um), (1, 1, 1.0));
     }
 
     /// Rule (odb `lefinReader::layer`): `MASK n` on a layer is its mask count (`setNumMasks`).
