@@ -124,6 +124,9 @@ pub mod design;
 /// Rule-deck reader (the plain rule-text dialect): preprocessor, statements, symbol table and
 /// expression items. Evaluating the rules belongs to the engines (drc, lvs).
 pub mod deck;
+/// Reader for a rule-deck run's plain-text results database (per check: counts, description, results), for
+/// comparing another engine's results check by check.
+pub mod deck_results;
 /// Shared, std-only diagnostic-verbosity control (`-q`/`-v`, `VYGES_LOG`) — the
 /// common CLI plumbing engines reuse, so every Vyges binary behaves identically.
 pub mod verbosity;
