@@ -121,6 +121,9 @@ pub mod lef58_samemask;
 /// (DBU, PDN) + `COMPONENTS`, parsed once.
 pub mod def;
 pub mod design;
+/// Rule-deck reader (the plain rule-text dialect): preprocessor, statements, symbol table and
+/// expression items. Evaluating the rules belongs to the engines (drc, lvs).
+pub mod deck;
 /// Shared, std-only diagnostic-verbosity control (`-q`/`-v`, `VYGES_LOG`) — the
 /// common CLI plumbing engines reuse, so every Vyges binary behaves identically.
 pub mod verbosity;
