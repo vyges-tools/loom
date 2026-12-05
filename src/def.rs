@@ -230,6 +230,83 @@ pub struct Def {
     /// without the LEF, or an undefined via): the path stayed on its layer past them, where the
     /// reference continues on the via's other layer. Zero when every switch was known.
     pub unresolved_vias: usize,
+    /// `DIEAREA` points as written, in DEF units: two points are a rectangle's corners, more
+    /// are a polygon (odb `dieAreaCallback`). Empty when the DEF states none.
+    pub die_area: Vec<(i64, i64)>,
+    /// `ROW` statements as written, in file order.
+    pub rows: Vec<Row>,
+    /// `TRACKS` statements as written, in file order.
+    pub tracks: Vec<Tracks>,
+    /// Floorplan statements (`DIEAREA`, `ROW`, `TRACKS`) that could not be read, each with why.
+    pub floorplan_problems: Vec<String>,
+}
+
+/// Direction of a `ROW`: odb makes a row vertical only when `DO x BY y` has `y` other than 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowDir {
+    Horizontal,
+    Vertical,
+}
+
+/// One DEF `ROW name site x y orient [DO nx BY ny [STEP sx sy]] ;`, DEF units.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    pub name: String,
+    pub site: String,
+    pub x: i64,
+    pub y: i64,
+    pub orient: String,
+    pub dir: RowDir,
+    /// Sites in the row: `nx` (horizontal) or `ny` (vertical); 1 without `DO`.
+    pub num_sites: i64,
+    /// The STEP along the row direction, when written.
+    pub step: Option<i64>,
+}
+
+impl Row {
+    /// The site pitch odb gives the row (`definRow::begin`): the STEP when written, else the site's
+    /// extent along the row after orientation (the sites abut). `Err` where odb ignores the row:
+    /// a site the LEF does not define, or a STEP smaller than the site extent on a row of more
+    /// than one site (overlapping sites).
+    pub fn site_pitch(&self, lef: &crate::lef::Lef, units_per_um: f64) -> Result<i64, String> {
+        let Some((w, h)) = lef.sites.get(&self.site).and_then(|s| s.size_um) else {
+            return Err(format!("row {}: undefined site {}", self.name, self.site));
+        };
+        let (w, h) = ((w * units_per_um).round() as i64, (h * units_per_um).round() as i64);
+        // a quarter turn (E, W, FE, FW) swaps the site's width and height
+        let turned = matches!(self.orient.as_str(), "E" | "W" | "FE" | "FW");
+        let (dx, dy) = if turned { (h, w) } else { (w, h) };
+        let extent = if self.dir == RowDir::Vertical { dy } else { dx };
+        let pitch = self.step.unwrap_or(extent);
+        if self.num_sites > 1 && pitch < extent {
+            return Err(format!(
+                "row {}: site spacing {pitch} smaller than the site extent {extent}; sites overlap",
+                self.name
+            ));
+        }
+        Ok(pitch)
+    }
+}
+
+/// Axis of a `TRACKS` pattern: `X` tracks are vertical lines at x positions, `Y` horizontal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackAxis {
+    X,
+    Y,
+}
+
+/// One DEF `TRACKS {X|Y} start DO n STEP s [MASK m [SAMEMASK]] [LAYER l ...] ;`, DEF units.
+/// odb adds the pattern to each named layer's track grid (`definTracks::tracksLayer`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tracks {
+    pub axis: TrackAxis,
+    pub start: i64,
+    pub count: i64,
+    pub step: i64,
+    /// `MASK m`: the mask of the first track, 0 when not written.
+    pub first_mask: i64,
+    pub same_mask: bool,
+    pub layers: Vec<String>,
 }
 
 impl ViaDef {
@@ -366,6 +443,7 @@ impl Def {
         };
         let unresolved_vias = vias.unresolved.get();
         let comps = parse_components(&tref);
+        let fp = parse_floorplan(&tref);
         let pins = parse_pins(&tref);
         let mut nets = nets;
         attach_pins(&mut nets, &pins);
@@ -379,6 +457,10 @@ impl Def {
             via_defs,
             pins,
             unresolved_vias,
+            die_area: fp.die_area,
+            rows: fp.rows,
+            tracks: fp.tracks,
+            floorplan_problems: fp.problems,
         })
     }
 
@@ -766,6 +848,163 @@ fn section_end(toks: &[&str], name: &str, from: usize) -> usize {
     (from..toks.len())
         .find(|&i| toks[i] == "END" && toks.get(i + 1) == Some(&name))
         .unwrap_or(toks.len())
+}
+
+#[derive(Default)]
+struct Floorplan {
+    die_area: Vec<(i64, i64)>,
+    rows: Vec<Row>,
+    tracks: Vec<Tracks>,
+    problems: Vec<String>,
+}
+
+/// Sections that end at `END <name>`; a `ROW` or `TRACKS` inside one (a PROPERTYDEFINITIONS entry
+/// `ROW p STRING ;`) is not a floorplan statement.
+const SECTIONS: &[&str] = &[
+    "PROPERTYDEFINITIONS", "VIAS", "STYLES", "NONDEFAULTRULES", "REGIONS", "COMPONENTS", "PINS",
+    "PINPROPERTIES", "BLOCKAGES", "SLOTS", "FILLS", "SPECIALNETS", "NETS", "SCANCHAINS", "GROUPS",
+];
+
+/// The top-level `DIEAREA`, `ROW` and `TRACKS` statements, in file order.
+fn parse_floorplan(toks: &[&str]) -> Floorplan {
+    let mut fp = Floorplan::default();
+    let mut i = 0;
+    while i < toks.len() {
+        let t = toks[i];
+        if SECTIONS.contains(&t) {
+            // to its `END <name>`
+            i += 1;
+            while i + 1 < toks.len() && !(toks[i] == "END" && toks[i + 1] == t) {
+                i += 1;
+            }
+            i += 2;
+            continue;
+        }
+        if t == "BEGINEXT" {
+            while i < toks.len() && toks[i] != "ENDEXT" {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if t == "END" {
+            i += 2;
+            continue;
+        }
+        let end = toks[i..].iter().position(|x| *x == ";").map_or(toks.len(), |k| i + k);
+        let stmt = &toks[i..end];
+        let read = match t {
+            "DIEAREA" => die_area(stmt).map(|p| fp.die_area = p),
+            "ROW" => row(stmt).map(|r| fp.rows.push(r)),
+            "TRACKS" => tracks(stmt).map(|r| fp.tracks.push(r)),
+            _ => Ok(()),
+        };
+        if let Err(e) = read {
+            fp.problems.push(format!("{t}: {e}: `{}`", stmt.join(" ")));
+        }
+        i = end + 1;
+    }
+    fp
+}
+
+fn int(t: &str) -> Result<i64, String> {
+    // DEF numbers are integers; a number with a point is truncated, as odb's row and track
+    // callbacks pass the parser's double into an `int` parameter
+    t.parse::<i64>().or_else(|_| t.parse::<f64>().map(|v| v as i64)).map_err(|_| format!("`{t}` is not a number"))
+}
+
+/// `DIEAREA ( x y ) ( x y ) ...` — at least two points (odb: "missing point(s)" otherwise).
+fn die_area(stmt: &[&str]) -> Result<Vec<(i64, i64)>, String> {
+    let mut pts = Vec::new();
+    let mut k = 1;
+    while k < stmt.len() {
+        match stmt[k..] {
+            ["(", x, y, ")", ..] => {
+                pts.push((int(x)?, int(y)?));
+                k += 4;
+            }
+            _ => return Err(format!("unexpected `{}`", stmt[k])),
+        }
+    }
+    if pts.len() < 2 {
+        return Err("missing point(s)".to_string());
+    }
+    Ok(pts)
+}
+
+/// `ROW name site x y orient [DO nx BY ny [STEP sx sy]] [+ PROPERTY ...]` — direction and site
+/// count as odb's `rowCallback`: horizontal with `nx` sites when `ny` is 1, else vertical with `ny`.
+fn row(stmt: &[&str]) -> Result<Row, String> {
+    let [_, name, site, x, y, orient, rest @ ..] = stmt else {
+        return Err("too few fields".to_string());
+    };
+    let mut r = Row {
+        name: name.to_string(),
+        site: site.to_string(),
+        x: int(x)?,
+        y: int(y)?,
+        orient: orient.to_string(),
+        dir: RowDir::Horizontal,
+        num_sites: 1,
+        step: None,
+    };
+    if let ["DO", nx, "BY", ny, more @ ..] = rest {
+        let (nx, ny) = (int(nx)?, int(ny)?);
+        let step = match more {
+            ["STEP", sx, sy, ..] => Some((int(sx)?, int(sy)?)),
+            _ => None,
+        };
+        if ny == 1 {
+            r.num_sites = nx;
+            r.step = step.map(|s| s.0);
+        } else {
+            r.dir = RowDir::Vertical;
+            r.num_sites = ny;
+            r.step = step.map(|s| s.1);
+        }
+    }
+    Ok(r)
+}
+
+/// `TRACKS {X|Y} start DO n STEP s [MASK m [SAMEMASK]] [LAYER l ...]`.
+fn tracks(stmt: &[&str]) -> Result<Tracks, String> {
+    let [_, axis, start, "DO", count, "STEP", step, rest @ ..] = stmt else {
+        return Err("expected `TRACKS {X|Y} start DO n STEP s`".to_string());
+    };
+    let axis = match *axis {
+        "X" => TrackAxis::X,
+        "Y" => TrackAxis::Y,
+        a => return Err(format!("axis `{a}` is not X or Y")),
+    };
+    let mut t = Tracks {
+        axis,
+        start: int(start)?,
+        count: int(count)?,
+        step: int(step)?,
+        first_mask: 0,
+        same_mask: false,
+        layers: Vec::new(),
+    };
+    let mut k = 0;
+    while k < rest.len() {
+        match rest[k] {
+            "MASK" => {
+                let m = rest.get(k + 1).ok_or("MASK without a number")?;
+                t.first_mask = int(m)?;
+                k += 2;
+            }
+            "SAMEMASK" => {
+                t.same_mask = true;
+                k += 1;
+            }
+            "LAYER" => k += 1,
+            name => {
+                t.layers.push(name.to_string());
+                k += 1;
+            }
+        }
+    }
+    Ok(t)
 }
 
 fn parse_components(toks: &[&str]) -> Vec<Comp> {
@@ -1900,5 +2139,76 @@ END NETS\nEND DESIGN\n";
         assert_eq!(layers(&d, "a"), vec!["met1", "met1", "met1"]);
         assert_eq!(layers(&d, "b"), vec!["met2", "met1"]);
         assert_eq!(d.unresolved_vias, 3);
+    }
+
+    const FLOORPLAN_DEF: &str = "VERSION 5.8 ;\nDESIGN top ;\nUNITS DISTANCE MICRONS 1000 ;\n\
+        PROPERTYDEFINITIONS\n  COMPONENT cprop STRING ;\n  ROW rowprop STRING ;\n  DESIGN TRACKS INTEGER ;\nEND PROPERTYDEFINITIONS\n\
+        DIEAREA ( 0 0 ) ( 2920000 3520000 ) ;\n\
+        ROW ROW_0 unithd 5520 10880 N DO 6323 BY 1 STEP 460 0 ;\n\
+        ROW ROW_1 unithd 5520 13600 FS DO 6323 BY 1 ;\n\
+        ROW COL_0 unithd 100 200 N DO 1 BY 40 STEP 0 2720 ;\n\
+        ROW ONE unithd 0 0 N ;\n\
+        ROW VCOL unithd 0 0 N DO 1 BY 5 ;\n\
+        ROW BAD unithd 0 0 N DO 3 BY 1 STEP 100 0 ;\n\
+        ROW ODD nosuch 0 0 N DO 3 BY 1 ;\n\
+        TRACKS X 230 DO 6348 STEP 460 LAYER li1 ;\n\
+        TRACKS Y 170 DO 10353 STEP 340 MASK 2 SAMEMASK LAYER met1 met2 ;\n\
+        TRACKS Z 0 DO 1 STEP 1 LAYER met1 ;\n\
+        COMPONENTS 0 ;\nEND COMPONENTS\nEND DESIGN\n";
+
+    /// Rules (odb `dieAreaCallback`, `rowCallback`, `trackCallback`): DIEAREA keeps its points; a ROW
+    /// is horizontal with `nx` sites when `DO nx BY ny` has ny 1, else vertical with ny sites and the
+    /// y STEP; without DO it has one site; TRACKS keep axis, start, count, step, first mask,
+    /// same-mask and every layer named. A ROW inside PROPERTYDEFINITIONS is not a row; a statement
+    /// that cannot be read is reported and the rest are still read.
+    #[test]
+    fn die_area_rows_and_tracks_are_read() {
+        let d = Def::parse(FLOORPLAN_DEF).unwrap();
+        assert_eq!(d.die_area, [(0, 0), (2920000, 3520000)]);
+        let names: Vec<&str> = d.rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["ROW_0", "ROW_1", "COL_0", "ONE", "VCOL", "BAD", "ODD"]);
+        let r0 = &d.rows[0];
+        assert_eq!((r0.x, r0.y, r0.orient.as_str(), r0.dir), (5520, 10880, "N", RowDir::Horizontal));
+        assert_eq!((r0.num_sites, r0.step), (6323, Some(460)));
+        assert_eq!((d.rows[1].step, d.rows[1].orient.as_str()), (None, "FS"));
+        let c = &d.rows[2];
+        assert_eq!((c.dir, c.num_sites, c.step), (RowDir::Vertical, 40, Some(2720)));
+        assert_eq!((d.rows[3].dir, d.rows[3].num_sites, d.rows[3].step), (RowDir::Horizontal, 1, None));
+        assert_eq!(d.tracks.len(), 2);
+        let t = &d.tracks[1];
+        assert_eq!((t.axis, t.start, t.count, t.step), (TrackAxis::Y, 170, 10353, 340));
+        assert_eq!((t.first_mask, t.same_mask, t.layers.clone()), (2, true, vec!["met1".to_string(), "met2".to_string()]));
+        assert_eq!((d.tracks[0].first_mask, d.tracks[0].same_mask), (0, false));
+        assert_eq!(d.floorplan_problems.len(), 1, "{:?}", d.floorplan_problems);
+        assert!(d.floorplan_problems[0].contains("Z"));
+        let one_point = Def::parse(&FLOORPLAN_DEF.replace("( 0 0 ) ( 2920000 3520000 )", "( 0 0 )")).unwrap();
+        assert!(one_point.die_area.is_empty(), "odb: missing point(s)");
+        assert!(one_point.floorplan_problems.iter().any(|p| p.contains("missing point")));
+    }
+
+    /// Rules (odb `definRow::begin`): the site pitch is the STEP when written, else the site's extent
+    /// along the row after orientation (a quarter turn swaps width and height); a row whose site the
+    /// LEF does not define, or whose STEP is below the extent with more than one site, is ignored.
+    #[test]
+    fn row_site_pitch_follows_the_reference() {
+        let lef = crate::lef::Lef::parse(
+            "SITE unithd\n  CLASS CORE ;\n  SIZE 0.46 BY 2.72 ;\nEND unithd\nLAYER m\n  TYPE ROUTING ;\nEND m\n",
+        )
+        .unwrap();
+        let d = Def::parse(FLOORPLAN_DEF).unwrap();
+        let pitch: Vec<Result<i64, String>> = d.rows.iter().map(|r| r.site_pitch(&lef, d.units_per_um)).collect();
+        assert_eq!(pitch[0], Ok(460));
+        assert_eq!(pitch[1], Ok(460), "no STEP: the site width");
+        assert_eq!(pitch[2], Ok(2720), "vertical: the y STEP");
+        assert_eq!(pitch[3], Ok(460));
+        assert_eq!(pitch[4], Ok(2720), "vertical without STEP: the site height");
+        assert!(pitch[5].as_ref().is_err_and(|e| e.contains("overlap")), "{:?}", pitch[5]);
+        assert!(pitch[6].as_ref().is_err_and(|e| e.contains("undefined site")), "{:?}", pitch[6]);
+        let mut turned = d.rows[1].clone();
+        turned.orient = "E".to_string();
+        assert_eq!(turned.site_pitch(&lef, d.units_per_um), Ok(2720), "a quarter turn: the site height");
+        let mut one = d.rows[5].clone();
+        one.num_sites = 1;
+        assert_eq!(one.site_pitch(&lef, d.units_per_um), Ok(100), "one site cannot overlap");
     }
 }
