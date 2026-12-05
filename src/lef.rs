@@ -50,6 +50,8 @@ pub struct Layer {
     lef58_pitch: Vec<String>,
     /// `PROPERTY LEF58_TYPE "TYPE <kind> ;"`: the kind as written (MIMCAP, PADMETAL, ...).
     pub lef58_type: Option<String>,
+    /// `MASK n`: how many masks (colours) the layer is split over (odb `setNumMasks`).
+    pub num_masks: Option<u32>,
 }
 
 /// A layer's preferred routing direction (LEF `DIRECTION`).
@@ -512,6 +514,11 @@ fn apply_layer_stmt(stmt: &[String], l: &mut Layer) {
         ["OFFSET", ox, oy] => {
             if let (Some(x), Some(y)) = (num(ox), num(oy)) {
                 l.offset_um = Some((x, y));
+            }
+        }
+        ["MASK", n] => {
+            if let Ok(v) = n.parse::<u32>() {
+                l.num_masks = Some(v);
             }
         }
         ["MINWIDTH", w] => {
@@ -1393,6 +1400,13 @@ mod reference_rule_tests {
         assert!(lay("").has_routing_level());
         let cut = Lef::parse("LAYER V\n  TYPE CUT ;\nEND V\n").unwrap();
         assert!(!cut.layers["V"].has_routing_level(), "a cut layer has none");
+    }
+
+    /// Rule (odb `lefinReader::layer`): `MASK n` on a layer is its mask count (`setNumMasks`).
+    #[test]
+    fn a_layer_keeps_its_mask_count() {
+        let l = Lef::parse("LAYER M1\n  TYPE ROUTING ;\n  MASK 2 ;\nEND M1\nLAYER M2\n  TYPE ROUTING ;\nEND M2\n").unwrap();
+        assert_eq!((l.layers["M1"].num_masks, l.layers["M2"].num_masks), (Some(2), None));
     }
 
     /// Rules (odb `lefinReader::layer`): the layer spacing comes from a SPACING that has none of the

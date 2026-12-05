@@ -26,11 +26,12 @@ fn dump_grid_for_odb_compare() {
         let (px, py) = l.pitch_um.map_or((0, 0), |(x, y)| (d(x), d(y)));
         let (ox, oy) = l.offset_um.map_or((0, 0), |(x, y)| (d(x), d(y)));
         println!(
-            "DUMP L {name} {dir} {px} {py} {ox} {oy} {} {} {} {}",
+            "DUMP L {name} {dir} {px} {py} {ox} {oy} {} {} {} {} {}",
             l.min_width_um().map_or(0, d),
             l.spacing_um().map_or(0, d),
             d(l.width_um),
-            l.first_last_pitch_um.map_or(-1, d)
+            l.first_last_pitch_um.map_or(-1, d),
+            l.num_masks.unwrap_or(1)
         );
     }
     for s in lef.sites.values() {
