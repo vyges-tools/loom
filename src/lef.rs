@@ -245,6 +245,127 @@ pub struct Macro {
     /// around the cell's centre. Using the origin instead displaces every load by half a
     /// cell width, which is invisible on small cells and is not on wide ones.
     pub size_um: (f64, f64),
+    /// The macro's `CLASS` as written (`CORE WELLTAP`, `ENDCAP PRE`, `BLOCK`, ...).
+    pub class: Option<String>,
+}
+
+/// A fixed `VIA` definition (odb `lefinReader::via`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LefVia {
+    pub name: String,
+    pub default: bool,
+    pub resistance: Option<f64>,
+    /// Per layer, in file order, its `RECT`s as (x0, y0, x1, y1) microns, min before max.
+    pub shapes: Vec<(String, Vec<[f64; 4]>)>,
+    /// The generated-via form (`VIARULE` + `CUTSIZE` + `LAYERS` ...), when the via uses it.
+    pub params: Option<ViaParams>,
+}
+
+/// A via made from a generate rule (`VIA ... VIARULE r ; CUTSIZE ... ;`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ViaParams {
+    pub rule: String,
+    pub cut_size: (f64, f64),
+    /// (bottom metal, cut, top metal)
+    pub layers: (String, String, String),
+    pub cut_spacing: (f64, f64),
+    /// (bottom x, bottom y, top x, top y). odb writes an `OFFSET` over these, so when the via
+    /// states one, these are its values (`lefinReader::via`).
+    pub enclosure: [f64; 4],
+    pub rowcol: Option<(i64, i64)>,
+    pub origin: Option<(f64, f64)>,
+    pub pattern: Option<String>,
+}
+
+/// One layer of a `VIARULE ... GENERATE` (odb `lefinReader::viaGenerateRule`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ViaRuleLayer {
+    pub name: String,
+    pub direction: Option<Direction>,
+    pub enclosure: Option<(f64, f64)>,
+    pub width: Option<(f64, f64)>,
+    pub overhang: Option<f64>,
+    pub metal_overhang: Option<f64>,
+    pub rect: Option<[f64; 4]>,
+    pub spacing: Option<(f64, f64)>,
+    pub resistance: Option<f64>,
+}
+
+/// A `VIARULE ... GENERATE`: how a via between two metals is made for any wire width.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ViaGenerateRule {
+    pub name: String,
+    pub default: bool,
+    pub layers: Vec<ViaRuleLayer>,
+}
+
+/// The block a top-level `VIA` or `VIARULE` header opened.
+enum ViaBlock {
+    Via(LefVia, Option<String>),
+    Rule(ViaGenerateRule),
+    /// A VIARULE without GENERATE: a list of vias, not read here.
+    Other,
+}
+
+fn rect4(v: &[f64]) -> [f64; 4] {
+    [v[0].min(v[2]), v[1].min(v[3]), v[0].max(v[2]), v[1].max(v[3])]
+}
+
+/// Apply one `;`-terminated statement inside a `VIA` or `VIARULE ... GENERATE` block. Keywords match
+/// without case; layer and rule names keep theirs.
+fn apply_via_stmt(stmt: &[String], block: &mut ViaBlock, offset: &mut Option<[f64; 4]>) {
+    let up: Vec<String> = stmt.iter().map(|x| x.to_ascii_uppercase()).collect();
+    let t: Vec<&str> = up.iter().map(String::as_str).collect();
+    let nums: Vec<f64> = stmt.iter().skip(1).filter_map(|x| x.parse::<f64>().ok()).collect();
+    match block {
+        ViaBlock::Via(v, cur_layer) => {
+            let p = v.params.get_or_insert_with(ViaParams::default);
+            match t.as_slice() {
+                ["RESISTANCE", _] => v.resistance = nums.first().copied(),
+                ["LAYER", _] => {
+                    *cur_layer = Some(stmt[1].clone());
+                    v.shapes.push((stmt[1].clone(), Vec::new()));
+                }
+                ["RECT", ..] => {
+                    // `RECT [MASK n] x0 y0 x1 y1`: the mask number is the first of the numbers
+                    let coords = if t.get(1) == Some(&"MASK") { nums.get(1..).unwrap_or(&[]) } else { &nums[..] };
+                    if let (Some(_), Some((_, rects)), 4) = (cur_layer.as_ref(), v.shapes.last_mut(), coords.len()) {
+                        rects.push(rect4(coords));
+                    }
+                }
+                ["VIARULE", _] => p.rule = stmt[1].clone(),
+                ["CUTSIZE", _, _] if nums.len() == 2 => p.cut_size = (nums[0], nums[1]),
+                ["LAYERS", _, _, _] => p.layers = (stmt[1].clone(), stmt[2].clone(), stmt[3].clone()),
+                ["CUTSPACING", _, _] if nums.len() == 2 => p.cut_spacing = (nums[0], nums[1]),
+                ["ENCLOSURE", _, _, _, _] if nums.len() == 4 => p.enclosure = [nums[0], nums[1], nums[2], nums[3]],
+                ["ROWCOL", _, _] if nums.len() == 2 => p.rowcol = Some((nums[0] as i64, nums[1] as i64)),
+                ["ORIGIN", _, _] if nums.len() == 2 => p.origin = Some((nums[0], nums[1])),
+                ["OFFSET", _, _, _, _] if nums.len() == 4 => *offset = Some([nums[0], nums[1], nums[2], nums[3]]),
+                ["PATTERN", _] => p.pattern = Some(stmt[1].clone()),
+                _ => {}
+            }
+        }
+        ViaBlock::Rule(r) => {
+            if let ["LAYER", _] = t.as_slice() {
+                r.layers.push(ViaRuleLayer { name: stmt[1].clone(), ..ViaRuleLayer::default() });
+                return;
+            }
+            let Some(l) = r.layers.last_mut() else { return };
+            match t.as_slice() {
+                ["DIRECTION", "HORIZONTAL"] => l.direction = Some(Direction::Horizontal),
+                ["DIRECTION", "VERTICAL"] => l.direction = Some(Direction::Vertical),
+                ["ENCLOSURE", _, _] if nums.len() == 2 => l.enclosure = Some((nums[0], nums[1])),
+                ["WIDTH", _, "TO", _] if nums.len() == 2 => l.width = Some((nums[0], nums[1])),
+                ["OVERHANG", _] => l.overhang = nums.first().copied(),
+                ["METALOVERHANG", _] => l.metal_overhang = nums.first().copied(),
+                ["RECT", _, _, _, _] if nums.len() == 4 => l.rect = Some(rect4(&nums)),
+                ["SPACING", _, "BY", _] if nums.len() == 2 => l.spacing = Some((nums[0], nums[1])),
+                ["RESISTANCE", _] => l.resistance = nums.first().copied(),
+                _ => {}
+            }
+        }
+        ViaBlock::Other => {}
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -282,6 +403,11 @@ pub struct Lef {
     pub database_microns: Option<f64>,
     /// `SITE` blocks by name; a repeated name keeps the first, as odb's `lefinReader::site`.
     pub sites: BTreeMap<String, Site>,
+    /// Top-level `VIA` definitions in full, by name; a repeated name keeps the first (odb ignores a
+    /// duplicate). [`Lef::vias`] is the older layers-only view, which keeps the last.
+    pub via_defs: BTreeMap<String, LefVia>,
+    /// `VIARULE ... GENERATE` rules by name; a repeated name keeps the first (odb ignores it).
+    pub via_generate_rules: BTreeMap<String, ViaGenerateRule>,
 }
 
 /// Interpret ONE complete `;`-terminated statement from a `LAYER` block.
@@ -470,6 +596,10 @@ impl Lef {
         // a MACRO is. VIA blocks additionally record what they join; VIARULE is generated
         // geometry and only needs shielding.
         let mut cur_via: Option<(String, Vec<String>, bool)> = None;
+        let mut via_block: Option<ViaBlock> = None;
+        let mut via_offset: Option<[f64; 4]> = None;
+        let mut via_defs: BTreeMap<String, LefVia> = BTreeMap::new();
+        let mut via_generate_rules: BTreeMap<String, ViaGenerateRule> = BTreeMap::new();
         let mut in_propdefs = false;
         let mut shield: Option<String> = None;
         let mut cur_site: Option<Site> = None;
@@ -577,10 +707,50 @@ impl Lef {
                     ["END", n, ..] if n == name => {
                         let (n, ls, record) = cur_via.take().unwrap();
                         if record {
-                            vias.insert(n, ls);
+                            vias.insert(n.clone(), ls);
                         }
+                        stmt.clear();
+                        match via_block.take() {
+                            Some(ViaBlock::Via(mut v, _)) => {
+                                // odb skips the rectangles of a layer it does not know (ODB-0209)
+                                v.shapes.retain(|(l, _)| layers.contains_key(l));
+                                if let Some(p) = v.params.as_mut() {
+                                    if let Some(o) = via_offset.take() {
+                                        p.enclosure = o;
+                                    }
+                                }
+                                if v.params.as_ref().is_some_and(|p| p.rule.is_empty()) {
+                                    v.params = None;
+                                }
+                                via_defs.entry(n).or_insert(v);
+                            }
+                            Some(ViaBlock::Rule(mut r)) => {
+                                // odb stops the rule at a layer it does not know (ODB-0218)
+                                if let Some(k) = r.layers.iter().position(|l| !layers.contains_key(&l.name)) {
+                                    r.layers.truncate(k);
+                                }
+                                via_generate_rules.entry(n).or_insert(r);
+                            }
+                            _ => {}
+                        }
+                        via_offset = None;
+                        continue;
                     }
                     _ => {}
+                }
+                if let Some(block) = via_block.as_mut() {
+                    for w in line.split_whitespace() {
+                        match w.strip_suffix(';') {
+                            Some(head) => {
+                                if !head.is_empty() {
+                                    stmt.push(head.to_string());
+                                }
+                                apply_via_stmt(&stmt, block, &mut via_offset);
+                                stmt.clear();
+                            }
+                            None => stmt.push(w.to_string()),
+                        }
+                    }
                 }
                 continue;
             }
@@ -612,12 +782,23 @@ impl Lef {
                 // ⛔ A TOP-LEVEL via definition only. Inside a MACRO, `VIA 0.3 0.3 M1M2_PR ;` is a
                 // port's or an obstruction's via; read as a definition it opened via mode, which
                 // never closed, and every macro after it was lost.
-                ["VIA", name, ..] if cur_macro.is_none() => {
+                ["VIA", name, rest @ ..] if cur_macro.is_none() => {
                     cur_via = Some((name.to_string(), Vec::new(), true));
+                    let default = rest.iter().any(|w| w.eq_ignore_ascii_case("DEFAULT"));
+                    let v = LefVia { name: name.to_string(), default, ..LefVia::default() };
+                    via_block = Some(ViaBlock::Via(v, None));
+                    stmt.clear();
                     continue;
                 }
-                ["VIARULE", name, ..] if cur_macro.is_none() => {
+                ["VIARULE", name, rest @ ..] if cur_macro.is_none() => {
                     cur_via = Some((name.to_string(), Vec::new(), false));
+                    let has = |k: &str| rest.iter().any(|w| w.eq_ignore_ascii_case(k));
+                    via_block = Some(if has("GENERATE") {
+                        ViaBlock::Rule(ViaGenerateRule { name: name.to_string(), default: has("DEFAULT"), layers: Vec::new() })
+                    } else {
+                        ViaBlock::Other
+                    });
+                    stmt.clear();
                     continue;
                 }
                 _ => {}
@@ -671,6 +852,12 @@ impl Lef {
                             macros.insert(done.name.clone(), done);
                         }
                     }
+                    // the macro's own CLASS; a PORT's `CLASS` sits inside a PIN
+                    ["CLASS", rest @ ..] if cur_pin.is_none() => {
+                        let c = rest.join(" ");
+                        let c = c.trim_end_matches(';').trim();
+                        m.class = Some(c.to_ascii_uppercase());
+                    }
                     // SIZE <w> BY <h> ;
                     ["SIZE", w, "BY", h, ..] => {
                         if let (Ok(w), Ok(h)) =
@@ -688,6 +875,7 @@ impl Lef {
                     name: name.to_string(),
                     pins: BTreeMap::new(),
                     size_um: (0.0, 0.0),
+                    class: None,
                 });
                 cur_pin = None;
                 continue;
@@ -762,6 +950,8 @@ impl Lef {
             manufacturing_grid_um,
             database_microns,
             sites,
+            via_defs,
+            via_generate_rules,
         })
     }
 
@@ -1116,6 +1306,75 @@ mod reference_rule_tests {
         let m2 = with(&bad);
         assert_eq!((m2.pitch_um, m2.first_last_pitch_um), (Some((0.0, 0.0)), None));
         assert_eq!(layer("").pitch_um, Some((0.045, 0.036)), "no property: PITCH stands");
+    }
+
+    const VIA_LEF: &str = "LAYER met1\n  TYPE ROUTING ;\nEND met1\nLAYER via\n  TYPE CUT ;\nEND via\n\
+        LAYER met2\n  TYPE ROUTING ;\nEND met2\n\
+        VIA M1M2_PR DEFAULT\n  RESISTANCE 4.5 ;\n  LAYER met1 ;\n    RECT 0.16 0.13 -0.16 -0.13 ;\n\
+          LAYER via ;\n    RECT MASK 2 -0.075 -0.075 0.075 0.075 ;\n  LAYER nosuch ;\n    RECT 0 0 1 1 ;\n\
+          LAYER met2 ;\n    RECT -0.15 -0.13\n      0.15 0.13 ;\nEND M1M2_PR\n\
+        VIA M1M2_PR\n  LAYER met1 ;\n    RECT 0 0 9 9 ;\nEND M1M2_PR\n\
+        VIA gen1\n  VIARULE M1M2GEN ;\n  CUTSIZE 0.15 0.15 ;\n  LAYERS met1 via met2 ;\n  CUTSPACING 0.17 0.17 ;\n\
+          ENCLOSURE 0.085 0.055 0.055 0.085 ;\n  ROWCOL 2 3 ;\n  OFFSET 0.01 0.02 0.03 0.04 ;\nEND gen1\n\
+        VIARULE M1M2GEN GENERATE DEFAULT\n  LAYER met1 ;\n    ENCLOSURE 0.085 0.055 ;\n    WIDTH 0.14 TO 5 ;\n\
+          LAYER via ;\n    RECT -0.075 -0.075 0.075 0.075 ;\n    SPACING 0.32 BY 0.32 ;\n    RESISTANCE 4.5 ;\n\
+          LAYER met2 ;\n    ENCLOSURE 0.055 0.085 ;\nEND M1M2GEN\n\
+        VIARULE M1M2GEN GENERATE\n  LAYER met1 ;\n    ENCLOSURE 9 9 ;\nEND M1M2GEN\n\
+        VIARULE BAD GENERATE\n  LAYER met1 ;\n    ENCLOSURE 1 1 ;\n  LAYER nosuch ;\n  LAYER met2 ;\nEND BAD\n\
+        VIARULE LIST\n  LAYER met1 ;\n  VIA M1M2_PR ;\nEND LIST\n\
+        MACRO tap\n  CLASS CORE WELLTAP ;\n  SIZE 0.46 BY 2.72 ;\n  PIN VPB\n    DIRECTION INOUT ;\n    PORT\n      CLASS CORE ;\n\
+              LAYER met1 ;\n    END\n  END VPB\nEND tap\n\
+        MACRO inv\n  SIZE 1 BY 2.72 ;\nEND inv\n";
+
+    /// Rules (odb `lefinReader::via`): a VIA keeps DEFAULT, RESISTANCE and its RECTs per layer in file
+    /// order (min before max, a RECT's MASK number not a coordinate, a statement may span lines); a
+    /// layer odb does not know is skipped (ODB-0209); a second VIA of the same name is ignored. A
+    /// generated-style via keeps its rule, cut size, layers, cut spacing and rows/columns, and an
+    /// OFFSET is written over its enclosures. The older layers-only `vias` view is unchanged.
+    #[test]
+    fn vias_are_read_as_the_reference_reads_them() {
+        let l = Lef::parse(VIA_LEF).unwrap();
+        let v = &l.via_defs["M1M2_PR"];
+        assert!(v.default);
+        assert_eq!(v.resistance, Some(4.5));
+        let names: Vec<&str> = v.shapes.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["met1", "via", "met2"]);
+        assert_eq!(v.shapes[0].1, [[-0.16, -0.13, 0.16, 0.13]]);
+        assert_eq!(v.shapes[1].1, [[-0.075, -0.075, 0.075, 0.075]]);
+        assert_eq!(v.shapes[2].1, [[-0.15, -0.13, 0.15, 0.13]]);
+        assert!(v.params.is_none());
+        let g = l.via_defs["gen1"].params.clone().unwrap();
+        assert_eq!((g.rule.as_str(), g.cut_size, g.cut_spacing), ("M1M2GEN", (0.15, 0.15), (0.17, 0.17)));
+        assert_eq!(g.layers, ("met1".to_string(), "via".to_string(), "met2".to_string()));
+        assert_eq!((g.rowcol, g.enclosure), (Some((2, 3)), [0.01, 0.02, 0.03, 0.04]));
+        assert_eq!(l.vias["M1M2_PR"], ["met1"], "the older view keeps the last, as before");
+    }
+
+    /// Rules (odb `lefinReader::viaGenerateRule`): per layer ENCLOSURE, WIDTH min TO max, RECT,
+    /// SPACING x BY y, RESISTANCE; DEFAULT kept; a duplicate rule is ignored; a layer odb does not
+    /// know stops the rule there (ODB-0218); a VIARULE without GENERATE is not a generate rule.
+    #[test]
+    fn via_generate_rules_are_read_as_the_reference_reads_them() {
+        let l = Lef::parse(VIA_LEF).unwrap();
+        let r = &l.via_generate_rules["M1M2GEN"];
+        assert!(r.default);
+        assert_eq!(r.layers.len(), 3);
+        assert_eq!((r.layers[0].enclosure, r.layers[0].width), (Some((0.085, 0.055)), Some((0.14, 5.0))));
+        assert_eq!(r.layers[1].rect, Some([-0.075, -0.075, 0.075, 0.075]));
+        assert_eq!((r.layers[1].spacing, r.layers[1].resistance), (Some((0.32, 0.32)), Some(4.5)));
+        assert_eq!(r.layers[2].enclosure, Some((0.055, 0.085)));
+        let names: Vec<&str> = l.via_generate_rules["BAD"].layers.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, ["met1"]);
+        assert!(!l.via_generate_rules.contains_key("LIST"));
+    }
+
+    /// Rule: a macro keeps its own CLASS; a PORT's CLASS inside a PIN is not the macro's.
+    #[test]
+    fn macro_class_is_the_macros_own() {
+        let l = Lef::parse(VIA_LEF).unwrap();
+        assert_eq!(l.macros["tap"].class.as_deref(), Some("CORE WELLTAP"));
+        assert_eq!(l.macros["inv"].class, None);
+        assert_eq!(l.macros["tap"].size_um, (0.46, 2.72));
     }
 
     /// Rule (odb `dbTechLayer::setLef58Type`): a routing layer whose LEF58_TYPE is MIMCAP or
