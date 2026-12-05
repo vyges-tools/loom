@@ -909,13 +909,13 @@ impl Lef {
                     in_quote = false;
                     if let Some((n, mut l)) = cur.take() {
                         // odb ignores a LAYER whose name it already has (ODB-0180): the first stands
-                        if !layers.contains_key(&n) {
+                        if let std::collections::btree_map::Entry::Vacant(slot) = layers.entry(n.clone()) {
                             l.apply_lef58_pitch();
                             if l.routing {
                                 routing_order.push(n.clone());
                             }
-                            layer_order.push(n.clone());
-                            layers.insert(n, l);
+                            layer_order.push(n);
+                            slot.insert(l);
                         }
                     }
                 }
