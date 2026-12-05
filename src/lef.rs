@@ -301,7 +301,7 @@ pub struct ViaGenerateRule {
 
 /// The block a top-level `VIA` or `VIARULE` header opened.
 enum ViaBlock {
-    Via(LefVia, Option<String>),
+    Via(Box<LefVia>, Option<String>),
     Rule(ViaGenerateRule),
     /// A VIARULE without GENERATE: a list of vias, not read here.
     Other,
@@ -722,7 +722,7 @@ impl Lef {
                                 if v.params.as_ref().is_some_and(|p| p.rule.is_empty()) {
                                     v.params = None;
                                 }
-                                via_defs.entry(n).or_insert(v);
+                                via_defs.entry(n).or_insert(*v);
                             }
                             Some(ViaBlock::Rule(mut r)) => {
                                 // odb stops the rule at a layer it does not know (ODB-0218)
@@ -786,7 +786,7 @@ impl Lef {
                     cur_via = Some((name.to_string(), Vec::new(), true));
                     let default = rest.iter().any(|w| w.eq_ignore_ascii_case("DEFAULT"));
                     let v = LefVia { name: name.to_string(), default, ..LefVia::default() };
-                    via_block = Some(ViaBlock::Via(v, None));
+                    via_block = Some(ViaBlock::Via(Box::new(v), None));
                     stmt.clear();
                     continue;
                 }
