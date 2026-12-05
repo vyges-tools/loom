@@ -31,6 +31,146 @@ pub struct Layer {
     pub ac_peak: f64,      // AC peak current-density limit (mA/um)
     /// Same-mask spacing rules from `PROPERTY LEF58_*` strings (the forms odb drops).
     pub same_mask: crate::lef58_samemask::SameMaskRules,
+    /// `DIRECTION` — the preferred routing direction.
+    pub direction: Option<Direction>,
+    /// `PITCH p ;` or `PITCH px py ;` as (x, y) microns; one value sets both, as odb's `setPitch`.
+    pub pitch_um: Option<(f64, f64)>,
+    /// `OFFSET o ;` or `OFFSET ox oy ;` as (x, y) microns; one value sets both, as odb's `setOffset`.
+    pub offset_um: Option<(f64, f64)>,
+    /// `MINWIDTH` as written; see [`Layer::min_width_um`] for the value odb uses.
+    pub minwidth_um: Option<f64>,
+    /// The last plain `SPACING` (no RANGE / LENGTHTHRESHOLD / ADJACENTCUTS / ENDOFLINE / LAYER).
+    pub spacing_plain_um: Option<f64>,
+    /// The first entry of the last `SPACINGTABLE PARALLELRUNLENGTH`.
+    pub spacing_table_um: Option<f64>,
+    /// `LEF58_PITCH ... FIRSTLASTPITCH f`: the pitch of the first and last tracks, which `ifp`
+    /// uses to make non-uniform tracks when it is above zero.
+    pub first_last_pitch_um: Option<f64>,
+    /// `PROPERTY LEF58_PITCH` strings, applied over `PITCH` when the layer closes.
+    lef58_pitch: Vec<String>,
+}
+
+/// A layer's preferred routing direction (LEF `DIRECTION`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Horizontal,
+    Vertical,
+    Diag45,
+    Diag135,
+}
+
+impl Layer {
+    /// Apply the layer's `LEF58_PITCH` properties, in order, over its `PITCH`. odb reads layer
+    /// properties right after `PITCH` (`lefinReader::layer`), so the property wins wherever the
+    /// two are written. Grammar (`lefTechLayerPitchRuleParser`): `PITCH a [b] [FIRSTLASTPITCH f] ;`
+    /// and nothing else; a string that does not parse sets the pitch to 0 and clears
+    /// FIRSTLASTPITCH.
+    fn apply_lef58_pitch(&mut self) {
+        for value in std::mem::take(&mut self.lef58_pitch) {
+            let spaced = value.replace(';', " ; ");
+            let t: Vec<&str> = spaced.split_whitespace().collect();
+            let num = |s: &str| s.parse::<f64>().ok();
+            let (pitch, rest) = match t.as_slice() {
+                ["PITCH", a, b, rest @ ..] if num(a).is_some() && num(b).is_some() => {
+                    (num(a).zip(num(b)), rest)
+                }
+                ["PITCH", a, rest @ ..] => (num(a).map(|v| (v, v)), rest),
+                _ => (None, &[][..]),
+            };
+            let first_last = match rest {
+                [";"] => Some(None),
+                ["FIRSTLASTPITCH", f, ";"] => num(f).map(Some),
+                _ => None,
+            };
+            match (pitch, first_last) {
+                (Some(p), Some(f)) => {
+                    self.pitch_um = Some(p);
+                    if f.is_some() {
+                        self.first_last_pitch_um = f;
+                    }
+                }
+                _ => {
+                    self.pitch_um = Some((0.0, 0.0));
+                    self.first_last_pitch_um = None;
+                }
+            }
+        }
+    }
+
+    /// The minimum width odb uses: `MINWIDTH` when given, else, on a routing layer, `WIDTH`
+    /// (odb `lefinReader::layer`). `None` when neither applies.
+    pub fn min_width_um(&self) -> Option<f64> {
+        self.minwidth_um.or((self.routing && self.width_um > 0.0).then_some(self.width_um))
+    }
+
+    /// The layer's minimum spacing as odb's `getSpacing` holds it: odb applies every `SPACING`
+    /// statement first and every spacing table after, so a parallel-run-length table's first
+    /// entry wins over a plain `SPACING` wherever the two are written.
+    pub fn spacing_um(&self) -> Option<f64> {
+        self.spacing_table_um.or(self.spacing_plain_um)
+    }
+}
+
+/// LEF `SITE` class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SiteClass {
+    Pad,
+    Core,
+    Virtual,
+}
+
+/// A LEF `SITE`: the placement unit rows are made of.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Site {
+    pub name: String,
+    pub class: Option<SiteClass>,
+    /// `SIZE w BY h` in microns.
+    pub size_um: Option<(f64, f64)>,
+    pub symmetry_x: bool,
+    pub symmetry_y: bool,
+    pub symmetry_r90: bool,
+    /// `ROWPATTERN site orient ...` as (site, orientation) pairs.
+    pub row_pattern: Vec<(String, String)>,
+}
+
+/// Interpret one `;`-terminated statement of a `SITE` block. Keywords match without case; site
+/// names and orientations keep theirs.
+fn apply_site_stmt(stmt: &[String], site: &mut Site) {
+    let up: Vec<String> = stmt.iter().map(|x| x.to_ascii_uppercase()).collect();
+    let t: Vec<&str> = up.iter().map(String::as_str).collect();
+    match t.as_slice() {
+        ["SIZE", w, "BY", h] => {
+            if let (Ok(w), Ok(h)) = (w.parse::<f64>(), h.parse::<f64>()) {
+                site.size_um = Some((w, h));
+            }
+        }
+        ["CLASS", c] => {
+            site.class = match *c {
+                "PAD" => Some(SiteClass::Pad),
+                "CORE" => Some(SiteClass::Core),
+                "VIRTUAL" => Some(SiteClass::Virtual),
+                _ => site.class,
+            }
+        }
+        ["SYMMETRY", rest @ ..] => {
+            for r in rest {
+                match *r {
+                    "X" => site.symmetry_x = true,
+                    "Y" => site.symmetry_y = true,
+                    "R90" => site.symmetry_r90 = true,
+                    _ => {}
+                }
+            }
+        }
+        ["ROWPATTERN", ..] => {
+            for pair in stmt[1..].chunks(2) {
+                if let [n, o] = pair {
+                    site.row_pattern.push((n.clone(), o.clone()));
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Accumulate a layer's tokens to its `;`-terminated statements and apply each one; a quoted
@@ -126,6 +266,12 @@ pub struct Lef {
     /// scaled wrong, and nothing about the numbers would look unusual — so the assumption is
     /// recorded rather than made silently. See [`Lef::health`].
     pub unapplied_units: Vec<(String, f64)>,
+    /// `MANUFACTURINGGRID` in microns.
+    pub manufacturing_grid_um: Option<f64>,
+    /// `UNITS DATABASE MICRONS n` as written.
+    pub database_microns: Option<f64>,
+    /// `SITE` blocks by name; a repeated name keeps the first, as odb's `lefinReader::site`.
+    pub sites: BTreeMap<String, Site>,
 }
 
 /// Interpret ONE complete `;`-terminated statement from a `LAYER` block.
@@ -185,11 +331,66 @@ fn apply_layer_stmt(stmt: &[String], l: &mut Layer) {
         // inside it; the raw tokens are used, since the reader matches keywords itself
         ["PROPERTY", name, ..] if name.starts_with("LEF58_") => {
             let value = stmt[2..].join(" ");
-            l.same_mask.read_property(name, value.trim().trim_matches('"'));
+            let value = value.trim().trim_matches('"');
+            if *name == "LEF58_PITCH" {
+                l.lef58_pitch.push(value.to_string());
+            }
+            l.same_mask.read_property(name, value);
         }
         ["ACCURRENTDENSITY", "PEAK", v] => {
             if let Some(x) = num(v) {
                 l.ac_peak = x;
+            }
+        }
+        ["DIRECTION", d] => {
+            l.direction = match *d {
+                "HORIZONTAL" => Some(Direction::Horizontal),
+                "VERTICAL" => Some(Direction::Vertical),
+                "DIAG45" => Some(Direction::Diag45),
+                "DIAG135" => Some(Direction::Diag135),
+                _ => l.direction,
+            }
+        }
+        ["PITCH", p] => {
+            if let Some(v) = num(p) {
+                l.pitch_um = Some((v, v));
+            }
+        }
+        ["PITCH", px, py] => {
+            if let (Some(x), Some(y)) = (num(px), num(py)) {
+                l.pitch_um = Some((x, y));
+            }
+        }
+        ["OFFSET", o] => {
+            if let Some(v) = num(o) {
+                l.offset_um = Some((v, v));
+            }
+        }
+        ["OFFSET", ox, oy] => {
+            if let (Some(x), Some(y)) = (num(ox), num(oy)) {
+                l.offset_um = Some((x, y));
+            }
+        }
+        ["MINWIDTH", w] => {
+            if let Some(v) = num(w) {
+                l.minwidth_um = Some(v);
+            }
+        }
+        // odb sets the layer spacing only from a SPACING that is none of the qualified forms
+        ["SPACING", v, rest @ ..] => {
+            let qualified = rest.iter().any(|k| {
+                matches!(*k, "RANGE" | "LENGTHTHRESHOLD" | "ADJACENTCUTS" | "ENDOFLINE" | "LAYER")
+            });
+            if let (Some(x), false) = (num(v), qualified) {
+                l.spacing_plain_um = Some(x);
+            }
+        }
+        // PARALLELRUNLENGTH l... WIDTH w s s ... — odb takes the entry at width 0, length 0
+        ["SPACINGTABLE", "PARALLELRUNLENGTH", rest @ ..] => {
+            if let Some(i) = rest.iter().position(|k| *k == "WIDTH") {
+                if let Some(x) = rest.get(i + 2).and_then(|v| num(v)) {
+                    l.spacing_table_um = Some(x);
+                }
             }
         }
         _ => {}
@@ -254,6 +455,10 @@ impl Lef {
         let mut cur_via: Option<(String, Vec<String>, bool)> = None;
         let mut in_propdefs = false;
         let mut shield: Option<String> = None;
+        let mut cur_site: Option<Site> = None;
+        let mut sites: BTreeMap<String, Site> = BTreeMap::new();
+        let mut manufacturing_grid_um: Option<f64> = None;
+        let mut database_microns: Option<f64> = None;
         // A LEF statement is `;`-terminated and may span lines; these carry the partial one.
         let mut stmt: Vec<String> = Vec::new();
         let mut in_quote = false;
@@ -294,6 +499,34 @@ impl Lef {
             // ---- shielded blocks: NONDEFAULTRULE and SITE, to their `END <name>` ----
             // A NONDEFAULTRULE carries its own `LAYER met1 … END met1`; read as a tech layer, it
             // REPLACED met1 with the rule's width, losing the layer's resistance and thickness.
+            // ---- site mode: SIZE / CLASS / SYMMETRY / ROWPATTERN to `END <name>` ----
+            if let Some(site) = cur_site.as_mut() {
+                if let ["END", e, ..] = toks.as_slice() {
+                    if *e == site.name {
+                        stmt.clear();
+                        if let Some(done) = cur_site.take() {
+                            // odb: a site already seen is skipped, so the first one stands
+                            sites.entry(done.name.clone()).or_insert(done);
+                        }
+                        continue;
+                    }
+                }
+                // the raw words: the line fold above would upper-case a ROWPATTERN site name
+                // that starts a continuation line
+                for t in line.split_whitespace() {
+                    match t.strip_suffix(';') {
+                        Some(head) => {
+                            if !head.is_empty() {
+                                stmt.push(head.to_string());
+                            }
+                            apply_site_stmt(&stmt, site);
+                            stmt.clear();
+                        }
+                        None => stmt.push(t.to_string()),
+                    }
+                }
+                continue;
+            }
             if let Some(n) = &shield {
                 if let ["END", e, ..] = toks.as_slice() {
                     if e == n {
@@ -306,9 +539,17 @@ impl Lef {
             // `NONDEFAULTRULE ndrsp STRING ;` a PROPERTYDEFINITIONS block declares
             let header = !line.trim_end().ends_with(';');
             if header && cur_macro.is_none() && cur.is_none() && cur_via.is_none() && !in_propdefs && !in_units {
-                if let ["NONDEFAULTRULE" | "SITE", name, ..] = toks.as_slice() {
-                    shield = Some(name.to_string());
-                    continue;
+                match toks.as_slice() {
+                    ["NONDEFAULTRULE", name, ..] => {
+                        shield = Some(name.to_string());
+                        continue;
+                    }
+                    ["SITE", name, ..] => {
+                        stmt.clear();
+                        cur_site = Some(Site { name: name.to_string(), ..Site::default() });
+                        continue;
+                    }
+                    _ => {}
                 }
             }
 
@@ -347,6 +588,10 @@ impl Lef {
                     in_units = true;
                     continue;
                 }
+                ["MANUFACTURINGGRID", g, ..] if cur_macro.is_none() && cur.is_none() => {
+                    manufacturing_grid_um = g.trim_end_matches(';').parse::<f64>().ok();
+                    continue;
+                }
                 // ⛔ A TOP-LEVEL via definition only. Inside a MACRO, `VIA 0.3 0.3 M1M2_PR ;` is a
                 // port's or an obstruction's via; read as a definition it opened via mode, which
                 // never closed, and every macro after it was lost.
@@ -365,6 +610,9 @@ impl Lef {
             if in_units {
                 match toks.as_slice() {
                     ["END", "UNITS", ..] => in_units = false,
+                    ["DATABASE", m, v, ..] if m.eq_ignore_ascii_case("MICRONS") => {
+                        database_microns = v.trim_end_matches(';').parse::<f64>().ok();
+                    }
                     [q @ ("CAPACITANCE" | "RESISTANCE"), _unit, f, ..] => {
                         if let Ok(v) = f.trim_end_matches(';').parse::<f64>() {
                             if (v - 1.0).abs() > 1e-12 {
@@ -439,7 +687,8 @@ impl Lef {
                 ["END", name, ..] if cur.as_ref().map(|(n, _)| n == name).unwrap_or(false) => {
                     stmt.clear();
                     in_quote = false;
-                    if let Some((n, l)) = cur.take() {
+                    if let Some((n, mut l)) = cur.take() {
+                        l.apply_lef58_pitch();
                         if l.routing {
                             routing_order.push(n.clone());
                         }
@@ -493,6 +742,9 @@ impl Lef {
             thicknesses,
             vias,
             unapplied_units,
+            manufacturing_grid_um,
+            database_microns,
+            sites,
         })
     }
 
@@ -508,6 +760,12 @@ impl Lef {
             .and_then(|m| m.pins.get(pin))
             .map(|p| p.direction)
             .unwrap_or(PinDir::Unknown)
+    }
+
+    /// Database units per micron as odb sets them from this LEF: `UNITS DATABASE MICRONS`, at
+    /// least 1000 ("historically the database was always stored in nm"), 1000 when absent.
+    pub fn dbu_per_micron(&self) -> f64 {
+        self.database_microns.map_or(1000.0, |d| d.max(1000.0))
     }
 
     /// Default routing width for a layer (0.0 if unknown).
@@ -789,5 +1047,112 @@ mod reference_rule_tests {
         assert_eq!(m1.same_mask.two_widths.len(), 1);
         assert_eq!(m1.same_mask.min_spacing(), Some(0.13));
         assert!(m1.same_mask.unread.is_empty());
+    }
+
+    const GRID_LEF: &str = "UNITS\n  DATABASE MICRONS 2000 ;\nEND UNITS\nMANUFACTURINGGRID 0.005 ;\n\
+        SITE unithd\n  SYMMETRY Y ;\n  CLASS CORE ;\n  SIZE 0.46 BY 2.72 ;\nEND unithd\n\
+        SITE unithd\n  CLASS PAD ;\n  SIZE 9 BY 9 ;\nEND unithd\n\
+        SITE pat\n  CLASS core ;\n  SIZE 0.46 by 5.44 ;\n  ROWPATTERN unithd N\n    unithd FS ;\nEND pat\n\
+        LAYER met1\n  TYPE ROUTING ;\n  DIRECTION HORIZONTAL ;\n  PITCH 0.34 ;\n  OFFSET 0.17 ;\n\
+          WIDTH 0.14 ;\n  SPACING 0.14 ;\n  SPACING 0.28 RANGE 3 100 ;\nEND met1\n\
+        LAYER met2\n  TYPE ROUTING ;\n  DIRECTION VERTICAL ;\n  PITCH 0.46 0.48 ;\n  OFFSET 0.23 0.24 ;\n\
+          WIDTH 0.14 ;\n  MINWIDTH 0.12 ;\n\
+          SPACINGTABLE\n    PARALLELRUNLENGTH 0 1\n    WIDTH 0 0.15 0.15\n    WIDTH 3 0.15 0.28 ;\n\
+          SPACING 0.2 ;\nEND met2\n\
+        LAYER via\n  TYPE CUT ;\n  WIDTH 0.15 ;\nEND via\n";
+
+    /// Rules (odb `lefinReader::layer`): a one-value PITCH or OFFSET sets both x and y (`setPitch`,
+    /// `setOffset`); two values set x and y; DIRECTION is the preferred direction.
+    #[test]
+    fn pitch_offset_and_direction_per_layer() {
+        let l = Lef::parse(GRID_LEF).unwrap();
+        let m1 = &l.layers["met1"];
+        assert_eq!(m1.direction, Some(Direction::Horizontal));
+        assert_eq!((m1.pitch_um, m1.offset_um), (Some((0.34, 0.34)), Some((0.17, 0.17))));
+        let m2 = &l.layers["met2"];
+        assert_eq!(m2.direction, Some(Direction::Vertical));
+        assert_eq!((m2.pitch_um, m2.offset_um), (Some((0.46, 0.48)), Some((0.23, 0.24))));
+        assert_eq!(l.layers["via"].pitch_um, None);
+    }
+
+    /// Rules (odb `lefinReader::layer`, `lefTechLayerPitchRuleParser`): LEF58_PITCH is applied
+    /// after PITCH wherever it is written, one value setting both x and y; FIRSTLASTPITCH is kept;
+    /// a later property without FIRSTLASTPITCH keeps the earlier one; a string that does not parse
+    /// sets the pitch to 0 and clears FIRSTLASTPITCH. Seen on asap7 M2.
+    #[test]
+    fn lef58_pitch_overrides_pitch() {
+        let layer = |props: &str| {
+            let text = format!("{props}LAYER M2\n  TYPE ROUTING ;\n  PITCH 0.045 0.036 ;\nEND M2\n");
+            Lef::parse(&text).unwrap().layers["M2"].clone()
+        };
+        let one = "PROPERTY LEF58_PITCH \"\n PITCH 0.036 FIRSTLASTPITCH 0.045 ;\n \" ;\n";
+        let with = |props: &str| {
+            let text = format!("LAYER M2\n  TYPE ROUTING ;\n{props}  PITCH 0.045 0.036 ;\nEND M2\n");
+            Lef::parse(&text).unwrap().layers["M2"].clone()
+        };
+        let m2 = with(one);
+        assert_eq!((m2.pitch_um, m2.first_last_pitch_um), (Some((0.036, 0.036)), Some(0.045)));
+        let two = format!("{one}PROPERTY LEF58_PITCH \"PITCH 0.05 0.06 ;\" ;\n");
+        let m2 = with(&two);
+        assert_eq!((m2.pitch_um, m2.first_last_pitch_um), (Some((0.05, 0.06)), Some(0.045)));
+        let bad = format!("{one}PROPERTY LEF58_PITCH \"PITCH 0.05 EXTRA ;\" ;\n");
+        let m2 = with(&bad);
+        assert_eq!((m2.pitch_um, m2.first_last_pitch_um), (Some((0.0, 0.0)), None));
+        assert_eq!(layer("").pitch_um, Some((0.045, 0.036)), "no property: PITCH stands");
+    }
+
+    /// Rules (odb `lefinReader::layer`): the layer spacing comes from a SPACING that has none of the
+    /// qualified forms (RANGE etc.), and the spacing tables are applied after every SPACING, so a
+    /// PARALLELRUNLENGTH table's width-0 length-0 entry wins even when a SPACING is written later.
+    #[test]
+    fn spacing_follows_the_reference_precedence() {
+        let l = Lef::parse(GRID_LEF).unwrap();
+        assert_eq!(l.layers["met1"].spacing_um(), Some(0.14), "RANGE spacing does not set it");
+        let m2 = &l.layers["met2"];
+        assert_eq!((m2.spacing_plain_um, m2.spacing_table_um), (Some(0.2), Some(0.15)));
+        assert_eq!(m2.spacing_um(), Some(0.15), "the table is applied last");
+    }
+
+    /// Rule (odb `lefinReader::layer`): MINWIDTH when given, else a routing layer's WIDTH; a cut
+    /// layer without MINWIDTH has none.
+    #[test]
+    fn min_width_falls_back_to_width_on_routing_layers() {
+        let l = Lef::parse(GRID_LEF).unwrap();
+        assert_eq!(l.layers["met1"].min_width_um(), Some(0.14));
+        assert_eq!(l.layers["met2"].min_width_um(), Some(0.12));
+        assert_eq!(l.layers["via"].min_width_um(), None);
+    }
+
+    /// Rules: MANUFACTURINGGRID and UNITS DATABASE MICRONS are read; odb's database units are the
+    /// LEF's, at least 1000 (`lefinReader::units`), and 1000 when the LEF states none.
+    #[test]
+    fn manufacturing_grid_and_database_units() {
+        let l = Lef::parse(GRID_LEF).unwrap();
+        assert_eq!((l.manufacturing_grid_um, l.database_microns), (Some(0.005), Some(2000.0)));
+        assert_eq!(l.dbu_per_micron(), 2000.0);
+        let small = Lef::parse(&GRID_LEF.replace("MICRONS 2000", "MICRONS 100")).unwrap();
+        assert_eq!(small.dbu_per_micron(), 1000.0);
+        let none = Lef::parse("LAYER m\n  TYPE ROUTING ;\nEND m\n").unwrap();
+        assert_eq!((none.manufacturing_grid_um, none.dbu_per_micron()), (None, 1000.0));
+    }
+
+    /// Rules (odb `lefinReader::site`): a site keeps SIZE, CLASS, SYMMETRY and ROWPATTERN (which
+    /// may span lines); a second site of the same name is skipped, so the first stands; a SITE
+    /// reference inside a MACRO is not a site; the site block does not leak into the layers.
+    #[test]
+    fn sites_are_read_and_the_first_of_a_name_stands() {
+        let text = format!("{GRID_LEF}MACRO inv\n  CLASS CORE ;\n  SITE other ;\n  SIZE 1 BY 2.72 ;\nEND inv\n");
+        let l = Lef::parse(&text).unwrap();
+        let names: Vec<&str> = l.sites.keys().map(String::as_str).collect();
+        assert_eq!(names, ["pat", "unithd"]);
+        let u = &l.sites["unithd"];
+        assert_eq!((u.class, u.size_um), (Some(SiteClass::Core), Some((0.46, 2.72))));
+        assert_eq!((u.symmetry_x, u.symmetry_y, u.symmetry_r90), (false, true, false));
+        let p = &l.sites["pat"];
+        assert_eq!((p.class, p.size_um), (Some(SiteClass::Core), Some((0.46, 5.44))));
+        let want = [("unithd", "N"), ("unithd", "FS")].map(|(a, b)| (a.to_string(), b.to_string()));
+        assert_eq!(p.row_pattern, want);
+        assert_eq!(l.routing_order, ["met1", "met2"]);
+        assert_eq!(l.macros["inv"].size_um, (1.0, 2.72));
     }
 }
