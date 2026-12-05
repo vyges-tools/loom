@@ -579,6 +579,102 @@ pub fn read_deck(top: &Path, env: &HashMap<String, String>) -> std::io::Result<(
 mod tests {
     use super::*;
 
+    /// Test-only printer: statements back to rule text, one statement per line, for the round-trip check.
+    fn print(stmts: &[Stmt]) -> String {
+        fn line(toks: &[Tok]) -> String {
+            let w: Vec<String> = toks
+                .iter()
+                .map(|t| match t {
+                    Tok::Word(w) => w.clone(),
+                    Tok::Num(v) => format!("{v}"),
+                    Tok::Str(s) => format!("\"{s}\""),
+                    Tok::Open => "(".to_string(),
+                    Tok::Close => ")".to_string(),
+                    Tok::Sym(s) => s.clone(),
+                })
+                .collect();
+            w.join(" ")
+        }
+        let mut out = String::new();
+        for st in stmts {
+            match st {
+                Stmt::Plain { toks, .. } => out += &format!("{}\n", line(toks)),
+                Stmt::Rule { name, desc, body, .. } => {
+                    out += &format!("{name} {{\n");
+                    for d in desc {
+                        out += &format!("@ {d}\n");
+                    }
+                    for b in body {
+                        out += &format!("{}\n", line(b));
+                    }
+                    out += "}\n";
+                }
+            }
+        }
+        out
+    }
+
+    /// The statements without their source positions.
+    fn shape(stmts: &[Stmt]) -> Vec<(Option<&str>, &[String], Vec<&[Tok]>)> {
+        stmts
+            .iter()
+            .map(|st| match st {
+                Stmt::Plain { toks, .. } => (None, &[][..], vec![&toks[..]]),
+                Stmt::Rule { name, desc, body, .. } => (Some(name.as_str()), &desc[..], body.iter().map(|b| &b[..]).collect()),
+            })
+            .collect()
+    }
+
+    /// Read printed text back as statements.
+    fn reread(text: &str) -> (Vec<Stmt>, Vec<String>) {
+        let lines: Vec<Line> =
+            text.lines().enumerate().map(|(i, t)| Line { file: "printed".into(), no: i + 1, text: t.to_string() }).collect();
+        statements(&lines)
+    }
+
+    /// Rule: reading is lossless up to layout: parse -> print -> parse gives the same statements (names,
+    /// descriptions, bodies, tokens), whatever the original's line breaks, comments and spacing.
+    #[test]
+    fn parse_print_parse_round_trip() {
+        let top = deck(&[(
+            "rt.cal",
+            "LAYER M1 15\nLAYER MAP 15 DATATYPE == 2 1015 // a comment\nVARIABLE S 0.05\n\
+             X = (M1 AND\n  (M1 NOT M2)) INTERACT \"q n\" /* block */\n\
+             R.1 { @ first line\n @ second line\n EXT X < S ABUT < 90 SINGULAR\n Y = SIZE X BY -0.01\n AREA Y < 1e-3\n}\n\
+             R.2 { INT X <= 0.1 OPPOSITE }\n3PU_a = X OR M1\n",
+        )]);
+        let (a, _, problems) = read_deck(&top, &HashMap::new()).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(a.len(), 7, "{a:?}");
+        let (b, problems) = reread(&print(&a));
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(shape(&a), shape(&b), "printed:\n{}", print(&a));
+    }
+
+    /// The round trip over a whole deck, for a real deck on the machine (not in the repo):
+    /// `DECK_ROUNDTRIP_TOP=top.cal [DECK_ROUNDTRIP_ENV=file of NAME=VALUE lines] cargo test -- --ignored`.
+    #[test]
+    #[ignore = "needs a deck on disk"]
+    fn parse_print_parse_round_trip_on_a_deck() {
+        let top = std::env::var("DECK_ROUNDTRIP_TOP").expect("DECK_ROUNDTRIP_TOP names the deck");
+        let mut env = HashMap::new();
+        if let Ok(f) = std::env::var("DECK_ROUNDTRIP_ENV") {
+            for l in std::fs::read_to_string(f).unwrap().lines() {
+                if let Some((k, v)) = l.split_once('=') {
+                    env.insert(k.trim().to_string(), v.trim().to_string());
+                }
+            }
+        }
+        let (a, _, _) = read_deck(Path::new(&top), &env).unwrap();
+        let (b, problems) = reread(&print(&a));
+        assert!(problems.is_empty(), "{:?}", &problems[..problems.len().min(5)]);
+        let (sa, sb) = (shape(&a), shape(&b));
+        let first = sa.iter().zip(&sb).position(|(x, y)| x != y);
+        assert!(sa.len() == sb.len() && first.is_none(), "{} vs {} statements; first differing {:?}", sa.len(), sb.len(),
+            first.map(|i| (&sa[i], &sb[i])));
+        eprintln!("round trip: {} statements equal", sa.len());
+    }
+
     fn deck(files: &[(&str, &str)]) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("deck-test-{}-{}", std::process::id(), files[0].1.len()));
         std::fs::create_dir_all(&dir).unwrap();
