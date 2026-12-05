@@ -48,6 +48,8 @@ pub struct Layer {
     pub first_last_pitch_um: Option<f64>,
     /// `PROPERTY LEF58_PITCH` strings, applied over `PITCH` when the layer closes.
     lef58_pitch: Vec<String>,
+    /// `PROPERTY LEF58_TYPE "TYPE <kind> ;"`: the kind as written (MIMCAP, PADMETAL, ...).
+    pub lef58_type: Option<String>,
 }
 
 /// A layer's preferred routing direction (LEF `DIRECTION`).
@@ -95,6 +97,14 @@ impl Layer {
                 }
             }
         }
+    }
+
+    /// Whether odb gives this layer a routing level: a `TYPE ROUTING` layer, unless its
+    /// `LEF58_TYPE` is MIMCAP or STACKEDMIMCAP, which sets the level to 0 and takes the layer out of
+    /// the routing-layer count (odb `dbTechLayer::setLef58Type`). Tools that walk routing levels
+    /// (the floorplanner's `make_tracks`, for one) skip a layer without one.
+    pub fn has_routing_level(&self) -> bool {
+        self.routing && !matches!(self.lef58_type.as_deref(), Some("MIMCAP" | "STACKEDMIMCAP"))
     }
 
     /// The minimum width odb uses: `MINWIDTH` when given, else, on a routing layer, `WIDTH`
@@ -334,6 +344,13 @@ fn apply_layer_stmt(stmt: &[String], l: &mut Layer) {
             let value = value.trim().trim_matches('"');
             if *name == "LEF58_PITCH" {
                 l.lef58_pitch.push(value.to_string());
+            }
+            // `TYPE <kind> ;` — odb sets the kind as soon as it reads it (lefTechLayerTypeParser)
+            if *name == "LEF58_TYPE" {
+                let spaced = value.replace(';', " ; ");
+                if let ["TYPE", kind, ..] = spaced.split_whitespace().collect::<Vec<_>>().as_slice() {
+                    l.lef58_type = Some(kind.to_string());
+                }
             }
             l.same_mask.read_property(name, value);
         }
@@ -1099,6 +1116,24 @@ mod reference_rule_tests {
         let m2 = with(&bad);
         assert_eq!((m2.pitch_um, m2.first_last_pitch_um), (Some((0.0, 0.0)), None));
         assert_eq!(layer("").pitch_um, Some((0.045, 0.036)), "no property: PITCH stands");
+    }
+
+    /// Rule (odb `dbTechLayer::setLef58Type`): a routing layer whose LEF58_TYPE is MIMCAP or
+    /// STACKEDMIMCAP has no routing level; any other LEF58_TYPE, or none, leaves it routing.
+    #[test]
+    fn a_mimcap_routing_layer_has_no_routing_level() {
+        let lay = |prop: &str| {
+            let text = format!("LAYER T\n  TYPE ROUTING ;\n  PITCH 9.6 ;\n{prop}END T\n");
+            Lef::parse(&text).unwrap().layers["T"].clone()
+        };
+        let mim = lay("  PROPERTY LEF58_TYPE \"\n    TYPE MIMCAP ; \" ;\n");
+        assert_eq!(mim.lef58_type.as_deref(), Some("MIMCAP"));
+        assert!(mim.routing && !mim.has_routing_level());
+        assert!(!lay("  PROPERTY LEF58_TYPE \"TYPE STACKEDMIMCAP ;\" ;\n").has_routing_level());
+        assert!(lay("  PROPERTY LEF58_TYPE \"TYPE PADMETAL ;\" ;\n").has_routing_level());
+        assert!(lay("").has_routing_level());
+        let cut = Lef::parse("LAYER V\n  TYPE CUT ;\nEND V\n").unwrap();
+        assert!(!cut.layers["V"].has_routing_level(), "a cut layer has none");
     }
 
     /// Rules (odb `lefinReader::layer`): the layer spacing comes from a SPACING that has none of the
