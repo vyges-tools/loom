@@ -614,8 +614,11 @@ mod tests {
         out
     }
 
+    /// A statement without its source position: rule name (None for a plain statement), description, bodies.
+    type Shape<'a> = (Option<&'a str>, &'a [String], Vec<&'a [Tok]>);
+
     /// The statements without their source positions.
-    fn shape(stmts: &[Stmt]) -> Vec<(Option<&str>, &[String], Vec<&[Tok]>)> {
+    fn shape(stmts: &[Stmt]) -> Vec<Shape<'_>> {
         stmts
             .iter()
             .map(|st| match st {
