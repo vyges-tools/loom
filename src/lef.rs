@@ -39,6 +39,9 @@ pub struct Layer {
     pub offset_um: Option<(f64, f64)>,
     /// `MINWIDTH` as written; see [`Layer::min_width_um`] for the value odb uses.
     pub minwidth_um: Option<f64>,
+    /// `AREA a ;`, square microns: the minimum metal area. The last statement wins, as odb's
+    /// `lefiLayer::setArea` keeps one value (`dbTechLayer::setArea` then stores it in dbu²).
+    pub area_um2: Option<f64>,
     /// The last plain `SPACING` (no RANGE / LENGTHTHRESHOLD / ADJACENTCUTS / ENDOFLINE / LAYER).
     pub spacing_plain_um: Option<f64>,
     /// The first entry of the last `SPACINGTABLE PARALLELRUNLENGTH`.
@@ -665,6 +668,11 @@ fn apply_layer_stmt(stmt: &[String], l: &mut Layer) {
         ["MINWIDTH", w] => {
             if let Some(v) = num(w) {
                 l.minwidth_um = Some(v);
+            }
+        }
+        ["AREA", a] => {
+            if let Some(v) = num(a) {
+                l.area_um2 = Some(v);
             }
         }
         // odb sets the layer spacing only from a SPACING that is none of the qualified forms
@@ -1720,6 +1728,18 @@ mod reference_rule_tests {
         assert_eq!(l.layers["met1"].min_width_um(), Some(0.14));
         assert_eq!(l.layers["met2"].min_width_um(), Some(0.12));
         assert_eq!(l.layers["via"].min_width_um(), None);
+    }
+
+    /// Rule (odb `lefiLayer::setArea`, `lefinReader::layer`): a layer's `AREA` is one value, the
+    /// last statement's; a qualified statement that contains AREA (`MINENCLOSEDAREA`, a spacing's
+    /// `AREA` field) is not it.
+    #[test]
+    fn min_area_is_the_last_area_statement() {
+        let t = "LAYER m1\n  TYPE ROUTING ;\n  AREA 0.083 ;\n  MINENCLOSEDAREA 0.2 ;\n  AREA 0.0675 ;\nEND m1\n\
+                 LAYER m2\n  TYPE ROUTING ;\n  SPACING 0.1 AREA 0.3 ;\nEND m2\n";
+        let l = Lef::parse(t).unwrap();
+        assert_eq!(l.layers["m1"].area_um2, Some(0.0675));
+        assert_eq!(l.layers["m2"].area_um2, None);
     }
 
     /// Rules: MANUFACTURINGGRID and UNITS DATABASE MICRONS are read; odb's database units are the
