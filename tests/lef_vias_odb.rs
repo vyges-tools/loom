@@ -45,7 +45,14 @@ fn dump_vias_for_odb_compare() {
     }
     for m in lef.macros.values() {
         let class = m.class.as_deref().map_or("NONE".to_string(), |c| c.replace(' ', "_"));
-        out.push(format!("DUMP M {} {class}", m.name));
+        out.push(format!(
+            "DUMP M {} {class} {} {}{}{}",
+            m.name,
+            m.site.as_deref().unwrap_or("-"),
+            m.symmetry_x as u8,
+            m.symmetry_y as u8,
+            m.symmetry_r90 as u8
+        ));
     }
     out.sort();
     for l in out {

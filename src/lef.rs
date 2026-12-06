@@ -251,6 +251,12 @@ pub struct Macro {
     pub size_um: (f64, f64),
     /// The macro's `CLASS` as written (`CORE WELLTAP`, `ENDCAP PRE`, `BLOCK`, ...).
     pub class: Option<String>,
+    /// `SITE name ;` (no site pattern): the site the macro is placed on (odb `setSite`).
+    pub site: Option<String>,
+    /// `SYMMETRY X Y R90`: the flips the macro allows (odb `setSymmetryX` / `Y` / `R90`).
+    pub symmetry_x: bool,
+    pub symmetry_y: bool,
+    pub symmetry_r90: bool,
 }
 
 /// A fixed `VIA` definition (odb `lefinReader::via`).
@@ -873,6 +879,24 @@ impl Lef {
                         let c = c.trim_end_matches(';').trim();
                         m.class = Some(c.to_ascii_uppercase());
                     }
+                    // `SITE name ;`; a `SITE name x y orient DO ...` pattern is not the macro's site
+                    ["SITE", rest @ ..] if cur_pin.is_none() => {
+                        let words: Vec<&str> =
+                            rest.iter().map(|w| w.trim_end_matches(';')).filter(|w| !w.is_empty()).collect();
+                        if let [name] = words.as_slice() {
+                            m.site = Some(name.to_string());
+                        }
+                    }
+                    ["SYMMETRY", rest @ ..] if cur_pin.is_none() => {
+                        for w in rest.iter().map(|w| w.trim_end_matches(';')) {
+                            match w {
+                                "X" => m.symmetry_x = true,
+                                "Y" => m.symmetry_y = true,
+                                "R90" => m.symmetry_r90 = true,
+                                _ => {}
+                            }
+                        }
+                    }
                     // SIZE <w> BY <h> ;
                     ["SIZE", w, "BY", h, ..] => {
                         if let (Ok(w), Ok(h)) =
@@ -890,7 +914,7 @@ impl Lef {
                     name: name.to_string(),
                     pins: BTreeMap::new(),
                     size_um: (0.0, 0.0),
-                    class: None,
+                    ..Macro::default()
                 });
                 cur_pin = None;
                 continue;
@@ -1386,6 +1410,18 @@ mod reference_rule_tests {
         let names: Vec<&str> = l.via_generate_rules["BAD"].layers.iter().map(|x| x.name.as_str()).collect();
         assert_eq!(names, ["met1"]);
         assert!(!l.via_generate_rules.contains_key("LIST"));
+    }
+
+    /// Rules (odb `lefinReader::macro`): a macro keeps its `SITE` (a site pattern is not it) and
+    /// each flip `SYMMETRY` allows; a macro without them has none.
+    #[test]
+    fn macro_site_and_symmetry() {
+        let l = Lef::parse("MACRO a\n  CLASS CORE ;\n  SITE unithd ;\n  SYMMETRY X Y ;\n  SIZE 1 BY 2 ;\nEND a\n\
+            MACRO b\n  SYMMETRY R90 ;\n  SITE core 0 0 N DO 2 BY 1 STEP 1 0 ;\nEND b\nMACRO c\n  SIZE 1 BY 1 ;\nEND c\n").unwrap();
+        let (a, b, c) = (&l.macros["a"], &l.macros["b"], &l.macros["c"]);
+        assert_eq!((a.site.as_deref(), a.symmetry_x, a.symmetry_y, a.symmetry_r90), (Some("unithd"), true, true, false));
+        assert_eq!((b.site.as_deref(), b.symmetry_x, b.symmetry_y, b.symmetry_r90), (None, false, false, true));
+        assert_eq!((c.site.as_deref(), c.symmetry_x || c.symmetry_y || c.symmetry_r90), (None, false));
     }
 
     /// Rule: a macro keeps its own CLASS; a PORT's CLASS inside a PIN is not the macro's.
