@@ -187,6 +187,35 @@ fn apply_site_stmt(stmt: &[String], site: &mut Site) {
     }
 }
 
+/// A `PROPERTY` statement's text is complete: its quotes are balanced and a `;` follows the last
+/// quote (or ends an unquoted value).
+fn property_closed(text: &str) -> bool {
+    let quotes = text.matches('"').count();
+    if quotes % 2 == 1 {
+        return false;
+    }
+    let tail = match text.rfind('"') {
+        Some(i) => &text[i + 1..],
+        None => text,
+    };
+    tail.contains(';')
+}
+
+/// `PROPERTY name "value" ;` (or an unquoted value): the name and the value inside the quotes.
+fn property_value(text: &str) -> Option<(&str, &str)> {
+    let body = text.trim_start();
+    let body = body.get(8..).filter(|_| body[..8].eq_ignore_ascii_case("PROPERTY"))?;
+    let body = body.trim_start();
+    let name_end = body.find(char::is_whitespace)?;
+    let (name, rest) = body.split_at(name_end);
+    let rest = rest.trim();
+    let value = match (rest.find('"'), rest.rfind('"')) {
+        (Some(a), Some(b)) if b > a => &rest[a + 1..b],
+        _ => rest.trim_end_matches(';').trim(),
+    };
+    Some((name, value))
+}
+
 /// Accumulate a layer's tokens to its `;`-terminated statements and apply each one; a quoted
 /// string (a `PROPERTY LEF58_x "...;..."` value) carries its semicolons and keywords inside.
 fn feed_layer_stmt(toks: &[&str], stmt: &mut Vec<String>, in_quote: &mut bool, layer: &mut Layer) {
@@ -251,6 +280,12 @@ pub struct Macro {
     pub size_um: (f64, f64),
     /// The macro's `CLASS` as written (`CORE WELLTAP`, `ENDCAP PRE`, `BLOCK`, ...).
     pub class: Option<String>,
+    /// Each `PROPERTY LEF58_CLASS "..."` string of the macro (not of a pin), in file order, as
+    /// written inside the quotes. [`Macro::master_class`] applies them over `class`.
+    pub lef58_class: Vec<String>,
+    /// Where the macro was defined among this parse's macros, from 0: odb gives masters ids in
+    /// the order its library creates them (`compare_by_id` orders by it).
+    pub index: usize,
     /// `SITE name ;` (no site pattern): the site the macro is placed on (odb `setSite`).
     pub site: Option<String>,
     /// `SYMMETRY X Y R90`: the flips the macro allows (odb `setSymmetryX` / `Y` / `R90`).
@@ -260,6 +295,89 @@ pub struct Macro {
     /// The `OBS` shapes in LEF order, each on the layer last named before it (odb
     /// `dbMaster::getObstructions`; polygons are kept as written, not decomposed).
     pub obs: Vec<(String, ObsShape)>,
+}
+
+impl Macro {
+    /// The class the macro ends up with, as odb's master type reads (`lefinReader::macro`): the
+    /// `CLASS` first, then each `LEF58_CLASS` string over it in file order, written back as class
+    /// words (`ENDCAP LEFTEDGE`, `CORE WELLTAP`). See [`lef58_class_type`] for how a string is read.
+    #[must_use]
+    pub fn master_class(&self) -> Option<String> {
+        let mut class = self.class.clone();
+        for v in &self.lef58_class {
+            if let (Some(c), _) = lef58_class_type(v) {
+                class = Some(c);
+            }
+        }
+        class
+    }
+}
+
+/// A `LEF58_CLASS` string read as odb's `lefMacroClassTypeParser` reads it, giving (the class
+/// words it sets, whether the whole string parsed). The rules, from that grammar:
+/// - `CLASS` then one family: `ENDCAP <kind>`, `COVER [BUMP]`, `RING`, `BLOCK [BLACKBOX] [SOFT]`,
+///   `CORE [FEEDTHRU] [TIEHIGH] [TIELOW] [SPACER] [ANTENNACELL] [WELLTAP]`, `PAD [INPUT] [OUTPUT]
+///   [INOUT] [POWER] [SPACER] [AREAIO]` (the optional words in that order), then `;`.
+/// - Each keyword sets the type the moment it matches, so the LAST matched wins (`CORE SPACER
+///   WELLTAP` is `CORE WELLTAP`), and a string that fails later keeps what it set (odb warns,
+///   ODB-2000, and keeps the type): `(Some(..), false)`.
+/// - Keywords match case-sensitively, as literal prefixes after skipped white space, with no
+///   word boundary (`ENDCAP PREX ;` sets `ENDCAP PRE`, then fails at `X`).
+/// - The `ENDCAP` kinds are tried in the grammar's order; no kind is a prefix of a later one.
+#[must_use]
+pub fn lef58_class_type(value: &str) -> (Option<String>, bool) {
+    const ENDCAP: [&str; 18] = [
+        "BOTTOMEDGE", "TOPEDGE", "RIGHTEDGE", "LEFTEDGE", "RIGHTBOTTOMEDGE", "LEFTBOTTOMEDGE", "RIGHTTOPEDGE",
+        "LEFTTOPEDGE", "RIGHTBOTTOMCORNER", "LEFTBOTTOMCORNER", "RIGHTTOPCORNER", "LEFTTOPCORNER", "PRE", "POST",
+        "TOPLEFT", "TOPRIGHT", "BOTTOMLEFT", "BOTTOMRIGHT",
+    ];
+    let mut rest = value;
+    // a keyword after white space, as a literal prefix (qi `lit` under the `space` skipper)
+    let mut lit = |w: &str| -> bool {
+        let t = rest.trim_start();
+        match t.strip_prefix(w) {
+            Some(r) => {
+                rest = r;
+                true
+            }
+            None => false,
+        }
+    };
+    let mut set: Option<String> = None;
+    if !lit("CLASS") {
+        return (None, false);
+    }
+    let family_ok = if lit("ENDCAP") {
+        match ENDCAP.iter().find(|k| lit(k)) {
+            Some(k) => {
+                set = Some(format!("ENDCAP {k}"));
+                true
+            }
+            None => false,
+        }
+    } else {
+        let families: [(&str, &[&str]); 5] = [
+            ("COVER", &["BUMP"]),
+            ("RING", &[]),
+            ("BLOCK", &["BLACKBOX", "SOFT"]),
+            ("CORE", &["FEEDTHRU", "TIEHIGH", "TIELOW", "SPACER", "ANTENNACELL", "WELLTAP"]),
+            ("PAD", &["INPUT", "OUTPUT", "INOUT", "POWER", "SPACER", "AREAIO"]),
+        ];
+        match families.iter().find(|(f, _)| lit(f)) {
+            Some((f, subs)) => {
+                set = Some((*f).to_string());
+                for sub in subs.iter() {
+                    if lit(sub) {
+                        set = Some(format!("{f} {sub}"));
+                    }
+                }
+                true
+            }
+            None => false,
+        }
+    };
+    let ok = family_ok && lit(";") && rest.trim().is_empty();
+    (set, ok)
 }
 
 /// One obstruction shape of a macro, in microns, relative to the macro origin.
@@ -646,6 +764,9 @@ impl Lef {
         // inside a macro's OBS block: the layer the shapes go on, and a shape statement
         // still open (a POLYGON may span lines; it ends at `;`)
         let mut obs: Option<(String, Vec<String>)> = None;
+        // a macro `PROPERTY` statement still open: the raw text so far (a quoted string may span
+        // lines, and nothing inside it is a keyword)
+        let mut macro_prop: Option<String> = None;
         let mut vias: BTreeMap<String, Vec<String>> = BTreeMap::new();
         // VIA / VIARULE blocks carry their own `LAYER <l> ;` lines. Those are not tech-layer
         // declarations and must not be read as such, so the block is shielded the same way
@@ -905,6 +1026,23 @@ impl Lef {
                     }
                     continue;
                 }
+                // `PROPERTY name "..." ;` read whole, from the raw text (a string keeps its case)
+                if macro_prop.is_none() && toks.first() == Some(&"PROPERTY") {
+                    macro_prop = Some(String::new());
+                }
+                if let Some(p) = macro_prop.as_mut() {
+                    p.push_str(line);
+                    p.push('\n');
+                    if property_closed(p) {
+                        let text = macro_prop.take().expect("open: set above");
+                        if let Some(("LEF58_CLASS", v)) = property_value(&text) {
+                            if cur_pin.is_none() {
+                                m.lef58_class.push(v.to_string());
+                            }
+                        }
+                    }
+                    continue;
+                }
                 match toks.as_slice() {
                     ["OBS", ..] if cur_pin.is_none() => {
                         obs = Some((String::new(), Vec::new()));
@@ -931,8 +1069,12 @@ impl Lef {
                             let p = cur_pin.take().unwrap();
                             m.pins.insert(p.name.clone(), p);
                         } else if &m.name == name {
-                            let done = cur_macro.take().unwrap();
-                            macros.insert(done.name.clone(), done);
+                            let mut done = cur_macro.take().unwrap();
+                            // odb keeps the first of a duplicate MACRO (ODB-0406, "ignoring")
+                            if !macros.contains_key(&done.name) {
+                                done.index = macros.len();
+                                macros.insert(done.name.clone(), done);
+                            }
                         }
                     }
                     // the macro's own CLASS; a PORT's `CLASS` sits inside a PIN
@@ -1611,5 +1753,70 @@ mod reference_rule_tests {
         assert_eq!(p.row_pattern, want);
         assert_eq!(l.routing_order, ["met1", "met2"]);
         assert_eq!(l.macros["inv"].size_um, (1.0, 2.72));
+    }
+}
+
+#[cfg(test)]
+mod lef58_class_tests {
+    use super::*;
+
+    /// Rules (odb `lefMacroClassTypeParser`, `lefinReader::macro`): each keyword sets the type as
+    /// it matches, so the last matched wins and a string that fails later keeps what it set;
+    /// keywords are case-sensitive literal prefixes with no word boundary; `;` must end it.
+    #[test]
+    fn lef58_class_strings_as_odb_reads_them() {
+        let t = |v: &str| lef58_class_type(v);
+        assert_eq!(t("CLASS ENDCAP LEFTEDGE ;"), (Some("ENDCAP LEFTEDGE".into()), true));
+        assert_eq!(t("\n  CLASS ENDCAP RIGHTBOTTOMEDGE ;\n"), (Some("ENDCAP RIGHTBOTTOMEDGE".into()), true));
+        assert_eq!(t("CLASS ENDCAP RIGHTTOPCORNER;"), (Some("ENDCAP RIGHTTOPCORNER".into()), true));
+        assert_eq!(t("CLASS ENDCAP BOTTOMRIGHT ;"), (Some("ENDCAP BOTTOMRIGHT".into()), true));
+        assert_eq!(t("CLASS CORE SPACER WELLTAP ;"), (Some("CORE WELLTAP".into()), true), "last matched wins");
+        assert_eq!(t("CLASS CORE WELLTAP SPACER ;"), (Some("CORE WELLTAP".into()), false), "optional words in order");
+        assert_eq!(t("CLASS ENDCAP PREX ;"), (Some("ENDCAP PRE".into()), false), "a prefix, no word boundary");
+        assert_eq!(t("CLASS ENDCAP ;"), (None, false));
+        assert_eq!(t("CLASS endcap LEFTEDGE ;"), (None, false), "case-sensitive");
+        assert_eq!(t("CLASS ENDCAP LEFTEDGE"), (Some("ENDCAP LEFTEDGE".into()), false), "no ;");
+        assert_eq!(t("CLASS ENDCAP LEFTEDGE ; x"), (Some("ENDCAP LEFTEDGE".into()), false), "text after ;");
+        assert_eq!(t("CLASS BLOCK SOFT ;"), (Some("BLOCK SOFT".into()), true));
+        assert_eq!(t("CLASS PAD INOUT ;"), (Some("PAD INOUT".into()), true));
+        assert_eq!(t("TYPE ENDCAP ;"), (None, false));
+    }
+
+    /// Rules: LEF58_CLASS is applied after CLASS (odb sets the CLASS type, then reads the
+    /// properties), over it, in file order; a string that sets nothing leaves the class, one that
+    /// sets a type and then fails keeps it (ODB-2000 is a warning); a pin's
+    /// property is not the macro's; inside a quoted string spanning lines, a line starting
+    /// `CLASS` is not the macro's CLASS.
+    #[test]
+    fn macro_lef58_class_over_class() {
+        let lef = "MACRO a\n  CLASS ENDCAP PRE ;\n  PROPERTY LEF58_CLASS \"CLASS ENDCAP LEFTEDGE ;\" ;\n  SIZE 1 BY 2 ;\nEND a\n\
+                   MACRO b\n  PROPERTY LEF58_CLASS \"\n    CLASS ENDCAP TOPEDGE ;\n  \" ;\n  CLASS CORE ;\n  SIZE 1 BY 2 ;\nEND b\n\
+                   MACRO c\n  CLASS CORE ;\n  PROPERTY LEF58_CLASS \"CLASS ENDCAP ;\" ;\n  PROPERTY LEF58_CLASS \"CLASS ENDCAP POST ;\" ;\nEND c\n\
+                   MACRO e\n  CLASS CORE ;\n  PROPERTY LEF58_CLASS \"CLASS ENDCAP RIGHTEDGE\" ;\nEND e\n\
+                   MACRO d\n  CLASS CORE ;\n  PIN A\n    PROPERTY LEF58_CLASS \"CLASS ENDCAP PRE ;\" ;\n  END A\n  PROPERTY other 3 ;\nEND d\n";
+        let l = Lef::parse(lef).expect("parses");
+        let mc = |n: &str| l.macros[n].master_class();
+        assert_eq!(l.macros["a"].class.as_deref(), Some("ENDCAP PRE"), "CLASS kept as written");
+        assert_eq!(mc("a").as_deref(), Some("ENDCAP LEFTEDGE"));
+        assert_eq!(l.macros["b"].class.as_deref(), Some("CORE"), "the string's CLASS line is not the macro's");
+        assert_eq!(mc("b").as_deref(), Some("ENDCAP TOPEDGE"), "applied after CLASS whatever the file order");
+        assert_eq!(mc("c").as_deref(), Some("ENDCAP POST"), "an empty result leaves it; the next applies");
+        assert_eq!(mc("e").as_deref(), Some("ENDCAP RIGHTEDGE"), "a failed string keeps what it set (odb warns)");
+        assert_eq!(l.macros["d"].lef58_class.len(), 0, "a pin's property is not the macro's");
+        assert_eq!(mc("d").as_deref(), Some("CORE"));
+        assert!(l.macros["d"].pins.contains_key("A"), "the pin is still read");
+    }
+
+    /// Rules (odb `lefinReader::macro`, ODB-0406): a MACRO whose name the library already has is
+    /// ignored, the first one stands; masters are numbered in the order they are created.
+    #[test]
+    fn duplicate_macro_first_stands_and_order_is_kept() {
+        let lef = "MACRO z\n  CLASS CORE ;\n  SIZE 1 BY 2 ;\nEND z\nMACRO a\n  CLASS BLOCK ;\nEND a\n\
+                   MACRO z\n  CLASS PAD ;\n  SIZE 9 BY 9 ;\nEND z\nMACRO m\n  CLASS RING ;\nEND m\n";
+        let l = Lef::parse(lef).expect("parses");
+        assert_eq!(l.macros["z"].class.as_deref(), Some("CORE"), "the first definition stands");
+        assert_eq!(l.macros["z"].size_um, (1.0, 2.0));
+        let order: Vec<(&str, usize)> = l.macros.values().map(|m| (m.name.as_str(), m.index)).collect();
+        assert_eq!(order, [("a", 1), ("m", 2), ("z", 0)], "a duplicate takes no index");
     }
 }
