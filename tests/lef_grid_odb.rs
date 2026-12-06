@@ -34,6 +34,18 @@ fn dump_grid_for_odb_compare() {
             l.num_masks.unwrap_or(1)
         );
     }
+    // C's %.6e: mantissa, then a signed exponent of at least two digits
+    let ce = |v: f64| {
+        let s = format!("{v:.6e}");
+        let (m, e) = s.split_once('e').expect("{:e} always writes an exponent");
+        let e: i32 = e.parse().expect("the exponent is an integer");
+        format!("{m}e{}{:02}", if e < 0 { '-' } else { '+' }, e.abs())
+    };
+    for name in lef.routing_order.iter().filter(|n| lef.layers[*n].has_routing_level()) {
+        let l = &lef.layers[name];
+        // odb keeps these as given in the LEF (ohm/sq, pF/um^2, pF/um)
+        println!("DUMP W {name} {} {} {}", ce(l.rpersq), ce(l.cpersqdist), ce(l.edge_cap));
+    }
     for name in &lef.layer_order {
         let t = lef.layers[name].layer_type.as_deref().unwrap_or("NONE");
         println!("DUMP Y {name} {t}");
