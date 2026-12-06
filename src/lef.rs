@@ -257,6 +257,16 @@ pub struct Macro {
     pub symmetry_x: bool,
     pub symmetry_y: bool,
     pub symmetry_r90: bool,
+    /// The `OBS` shapes in LEF order, each on the layer last named before it (odb
+    /// `dbMaster::getObstructions`; polygons are kept as written, not decomposed).
+    pub obs: Vec<(String, ObsShape)>,
+}
+
+/// One obstruction shape of a macro, in microns, relative to the macro origin.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ObsShape {
+    Rect([f64; 4]),
+    Polygon(Vec<(f64, f64)>),
 }
 
 /// A fixed `VIA` definition (odb `lefinReader::via`).
@@ -597,6 +607,28 @@ impl std::fmt::Display for LefError {
 }
 impl std::error::Error for LefError {}
 
+/// One OBS shape statement (`RECT [MASK n] x1 y1 x2 y2 ;` or `POLYGON [MASK n] x y ... ;`),
+/// tokens with the `;` still attached or separate. `ITERATE` forms and anything unreadable
+/// give `None` (dropped, not guessed at).
+fn obs_shape(words: &[String]) -> Option<ObsShape> {
+    let mut nums: Vec<f64> = Vec::new();
+    let mut it = words.iter().skip(1).map(|w| w.trim_end_matches(';')).filter(|w| !w.is_empty()).peekable();
+    if it.peek() == Some(&"MASK") {
+        it.next();
+        it.next();
+    }
+    for w in it {
+        nums.push(w.parse().ok()?);
+    }
+    match words.first().map(String::as_str) {
+        Some("RECT") if nums.len() == 4 => Some(ObsShape::Rect([nums[0], nums[1], nums[2], nums[3]])),
+        Some("POLYGON") if nums.len() >= 6 && nums.len().is_multiple_of(2) => {
+            Some(ObsShape::Polygon(nums.chunks(2).map(|p| (p[0], p[1])).collect()))
+        }
+        _ => None,
+    }
+}
+
 impl Lef {
     /// Parse LEF text. Errors when no `LAYER` blocks are found (a LEF with no
     /// layers is almost always a wrong/empty file). Consumers that want a lenient
@@ -611,6 +643,9 @@ impl Lef {
         // `LAYER <m> ;` (PIN PORT geometry) lines as tech-layer starts.
         let mut cur_macro: Option<Macro> = None;
         let mut cur_pin: Option<MacroPin> = None;
+        // inside a macro's OBS block: the layer the shapes go on, and a shape statement
+        // still open (a POLYGON may span lines; it ends at `;`)
+        let mut obs: Option<(String, Vec<String>)> = None;
         let mut vias: BTreeMap<String, Vec<String>> = BTreeMap::new();
         // VIA / VIARULE blocks carry their own `LAYER <l> ;` lines. Those are not tech-layer
         // declarations and must not be read as such, so the block is shielded the same way
@@ -846,7 +881,34 @@ impl Lef {
 
             // ---- macro mode: consume MACRO/PIN/DIRECTION, shield tech parsing ----
             if let Some(m) = cur_macro.as_mut() {
+                if let Some((layer, open)) = obs.as_mut() {
+                    if open.is_empty() {
+                        match toks.as_slice() {
+                            ["END", ..] => {
+                                obs = None;
+                                continue;
+                            }
+                            // LAYER <name> [EXCEPTPGNET] [SPACING s | DESIGNRULEWIDTH w] ;
+                            ["LAYER", name, ..] => {
+                                *layer = name.trim_end_matches(';').to_string();
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    open.extend(toks.iter().map(|t| t.to_string()));
+                    if open.last().is_some_and(|t| t.ends_with(';')) {
+                        let words: Vec<String> = std::mem::take(open);
+                        if let Some(shape) = obs_shape(&words) {
+                            m.obs.push((layer.clone(), shape));
+                        }
+                    }
+                    continue;
+                }
                 match toks.as_slice() {
+                    ["OBS", ..] if cur_pin.is_none() => {
+                        obs = Some((String::new(), Vec::new()));
+                    }
                     ["PIN", name, ..] => {
                         cur_pin = Some(MacroPin {
                             name: name.to_string(),
@@ -1414,6 +1476,28 @@ mod reference_rule_tests {
 
     /// Rules (odb `lefinReader::macro`): a macro keeps its `SITE` (a site pattern is not it) and
     /// each flip `SYMMETRY` allows; a macro without them has none.
+    /// Rules (odb lefin, MACRO OBS): each RECT / POLYGON goes on the layer last named in the
+    /// block, in LEF order; `MASK n` before the coordinates is skipped; a POLYGON may span
+    /// lines; a PIN PORT's LAYER/RECT is not an obstruction.
+    #[test]
+    fn macro_obstructions() {
+        let lef = Lef::parse(
+            "MACRO m\n  CLASS BLOCK ;\n  SIZE 20 BY 14 ;\n  PIN a\n    PORT\n      LAYER metal1 ;\n        RECT 0 0 1 1 ;\n    END\n  END a\n\
+             OBS\n    LAYER OVERLAP ;\n      POLYGON 0 0 10 0 10 7\n        20 7 20 14 0 14 ;\n    LAYER metal1 SPACING 0.1 ;\n      RECT MASK 2 1 2 3 4 ;\n      RECT 5 6 7 8 ;\n  END\nEND m\n",
+        )
+        .unwrap();
+        let obs = &lef.macros["m"].obs;
+        assert_eq!(
+            obs,
+            &[
+                ("OVERLAP".to_string(), ObsShape::Polygon(vec![(0.0, 0.0), (10.0, 0.0), (10.0, 7.0), (20.0, 7.0), (20.0, 14.0), (0.0, 14.0)])),
+                ("metal1".to_string(), ObsShape::Rect([1.0, 2.0, 3.0, 4.0])),
+                ("metal1".to_string(), ObsShape::Rect([5.0, 6.0, 7.0, 8.0])),
+            ]
+        );
+        assert!(lef.macros["m"].pins.contains_key("a"), "the macro still closes its pins");
+    }
+
     #[test]
     fn macro_site_and_symmetry() {
         let l = Lef::parse("MACRO a\n  CLASS CORE ;\n  SITE unithd ;\n  SYMMETRY X Y ;\n  SIZE 1 BY 2 ;\nEND a\n\

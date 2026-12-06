@@ -206,6 +206,22 @@ pub struct Comp {
     /// Placement orientation (`N`, `FS`, `E`, …). A 90-degree rotation swaps the cell's
     /// width and height, so anything deriving geometry from a LEF `SIZE` needs it.
     pub orient: String,
+    /// Placement status as written: `PLACED`, `FIXED`, `COVER` or `FIRM` (an `UNPLACED`
+    /// component has no location and is not listed).
+    pub status: String,
+    /// `+ HALO [SOFT] left bottom right top` (DBU), if given.
+    pub halo: Option<Halo>,
+}
+
+/// A component's halo: how far beyond its box each side keeps other cells out. A soft halo
+/// is a placement hint only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Halo {
+    pub soft: bool,
+    pub left: i64,
+    pub bottom: i64,
+    pub right: i64,
+    pub top: i64,
 }
 
 // ─────────────────────────── the unified design ────────────────────────────────
@@ -1022,14 +1038,15 @@ fn parse_components(toks: &[&str]) -> Vec<Comp> {
             let mut j = i + 3;
             let mut xy = None;
             let mut orient = String::from("N");
-            while j < body.len() && body[j] != ";" {
-                if (body[j] == "PLACED" || body[j] == "FIXED" || body[j] == "COVER")
-                    && body.get(j + 1) == Some(&"(")
-                {
+            let mut status = String::new();
+            let mut halo = None;
+            while j < body.len() && body[j] != ";" && body[j] != "-" {
+                if matches!(body[j], "PLACED" | "FIXED" | "COVER" | "FIRM") && body.get(j + 1) == Some(&"(") {
                     let x = body.get(j + 2).and_then(|t| t.parse().ok());
                     let y = body.get(j + 3).and_then(|t| t.parse().ok());
                     if let (Some(x), Some(y)) = (x, y) {
                         xy = Some((x, y));
+                        status = body[j].to_string();
                     }
                     // `( x y ) <orient>` — the token after the closing paren
                     if let Some(o) = body.get(j + 5) {
@@ -1037,7 +1054,19 @@ fn parse_components(toks: &[&str]) -> Vec<Comp> {
                             orient = o.to_string();
                         }
                     }
-                    break;
+                    j += 6;
+                    continue;
+                }
+                // + HALO [SOFT] left bottom right top
+                if body[j] == "HALO" && body.get(j.wrapping_sub(1)) == Some(&"+") {
+                    let soft = body.get(j + 1) == Some(&"SOFT");
+                    let k = j + 1 + usize::from(soft);
+                    let v: Vec<i64> = (k..k + 4).filter_map(|t| body.get(t).and_then(|t| t.parse().ok())).collect();
+                    if let [left, bottom, right, top] = v[..] {
+                        halo = Some(Halo { soft, left, bottom, right, top });
+                    }
+                    j = k + 4;
+                    continue;
                 }
                 j += 1;
             }
@@ -1049,6 +1078,8 @@ fn parse_components(toks: &[&str]) -> Vec<Comp> {
                         x,
                         y,
                         orient,
+                        status,
+                        halo,
                     });
                 }
             }
@@ -2210,5 +2241,26 @@ END NETS\nEND DESIGN\n";
         let mut one = d.rows[5].clone();
         one.num_sites = 1;
         assert_eq!(one.site_pitch(&lef, d.units_per_um), Ok(100), "one site cannot overlap");
+    }
+    /// Rules (DEF COMPONENTS): the status keyword before the location is kept (PLACED, FIXED,
+    /// COVER, FIRM); an UNPLACED component has no location and is not listed; `+ HALO [SOFT]
+    /// l b r t` may come before or after the placement.
+    #[test]
+    fn component_status_and_halo() {
+        let toks: Vec<&str> = "COMPONENTS 5 ; - a INV + FIXED ( 1 2 ) FS + HALO 10 20 30 40 ; - b INV + HALO SOFT 1 2 3 4 + FIRM ( 5 6 ) N ; \
+                               - c INV + UNPLACED ; - d INV + SOURCE DIST + PLACED ( -7 8 ) E ; - e INV + COVER ( 0 0 ) S ; END COMPONENTS"
+            .split_whitespace()
+            .collect();
+        let c = parse_components(&toks);
+        let got: Vec<(&str, &str, i64, &str, Option<Halo>)> = c.iter().map(|c| (c.name.as_str(), c.status.as_str(), c.x, c.orient.as_str(), c.halo)).collect();
+        assert_eq!(
+            got,
+            [
+                ("a", "FIXED", 1, "FS", Some(Halo { soft: false, left: 10, bottom: 20, right: 30, top: 40 })),
+                ("b", "FIRM", 5, "N", Some(Halo { soft: true, left: 1, bottom: 2, right: 3, top: 4 })),
+                ("d", "PLACED", -7, "E", None),
+                ("e", "COVER", 0, "S", None),
+            ]
+        );
     }
 }
