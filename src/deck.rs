@@ -809,9 +809,6 @@ type StmtView<'a> = (String, Vec<&'a [Tok]>, &'a [String], &'a (String, usize));
 pub fn undefined(stmts: &[Stmt], sy: &Symbols) -> Vec<String> {
     let macros: std::collections::HashSet<&str> =
         stmts.iter().filter_map(|st| if let Stmt::Macro { name, .. } = st { Some(name.as_str()) } else { None }).collect();
-    // rule-check names: `SELECT CHECK name` and the like name a rule check, not a layer
-    let rules: std::collections::HashSet<&str> =
-        stmts.iter().filter_map(|st| if let Stmt::Rule { name, .. } = st { Some(name.as_str()) } else { None }).collect();
     let expr = |toks: &[Tok], local: &[String], out: &mut Vec<String>| {
         if matches!(toks.first(), Some(Tok::Sym(b)) if b == "[") {
             return;
@@ -860,7 +857,7 @@ pub fn undefined(stmts: &[Stmt], sy: &Symbols) -> Vec<String> {
                 continue;
             }
             let Tok::Word(w) = t else { continue };
-            let defined = sy.layers.contains(w) || sy.variables.contains(w) || macros.contains(w.as_str()) || local.contains(w) || rules.contains(w.as_str());
+            let defined = sy.layers.contains(w) || sy.variables.contains(w) || macros.contains(w.as_str()) || local.contains(w);
             if w.eq_ignore_ascii_case("PRINT") || w.eq_ignore_ascii_case("RDB") {
                 file = true;
                 continue;
@@ -1230,15 +1227,6 @@ mod tests {
         assert_eq!(st.len(), 1, "{st:?}");
         let Stmt::Plain { toks, .. } = &st[0] else { panic!("{:?}", st[0]) };
         assert_eq!(toks, &tokens("LAYER L_3 1"));
-    }
-
-    /// Rule (from the decks): a rule-check name used in a statement (`ERC SELECT CHECK name`) is defined by the
-    /// rule check. Invented names.
-    #[test]
-    fn rule_check_names_are_defined() {
-        let top = deck(&[("t20.cal", "LAYER A_1 1\nR_ONE {\n COPY A_1\n}\nERC SELECT CHECK R_ONE\n")]);
-        let (_, _, probs) = read_deck(&top, &env(&[])).unwrap();
-        assert!(probs.is_empty(), "{probs:?}");
     }
 
     /// Rule (from the decks): a macro whose body assigns to one of its parameters defines, at each CMACRO call,
