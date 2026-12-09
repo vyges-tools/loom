@@ -671,6 +671,36 @@ pub fn symbols(stmts: &[Stmt]) -> Symbols {
             Stmt::Rule { body, .. } | Stmt::Macro { body, .. } => body.iter().for_each(|t| take(t)),
         }
     }
+    // a macro whose body assigns to one of its parameters (`P_OUT = ...`) defines, at each CMACRO call, the
+    // layer its argument names there
+    let outputs: HashMap<&str, Vec<usize>> = stmts
+        .iter()
+        .filter_map(|st| {
+            let Stmt::Macro { name, params, body, .. } = st else { return None };
+            let outs: Vec<usize> = params
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| body.iter().any(|t| matches!((t.first(), t.get(1)), (Some(Tok::Word(w)), Some(Tok::Sym(e))) if w == *p && e == "=")))
+                .map(|(i, _)| i)
+                .collect();
+            (!outs.is_empty()).then_some((name.as_str(), outs))
+        })
+        .collect();
+    let calls = stmts.iter().flat_map(|st| match st {
+        Stmt::Plain { toks, .. } => vec![&toks[..]],
+        Stmt::Rule { body, .. } | Stmt::Macro { body, .. } => body.iter().map(|b| &b[..]).collect(),
+    });
+    for t in calls {
+        if let (Some(Tok::Word(c)), Some(Tok::Word(m))) = (t.first(), t.get(1)) {
+            if c.eq_ignore_ascii_case("CMACRO") {
+                for &i in outputs.get(m.as_str()).into_iter().flatten() {
+                    if let Some(Tok::Word(a)) = t.get(2 + i) {
+                        sy.layers.insert(a.clone());
+                    }
+                }
+            }
+        }
+    }
     sy
 }
 
@@ -1197,6 +1227,15 @@ mod tests {
         assert_eq!(st.len(), 1, "{st:?}");
         let Stmt::Plain { toks, .. } = &st[0] else { panic!("{:?}", st[0]) };
         assert_eq!(toks, &tokens("LAYER L_3 1"));
+    }
+
+    /// Rule (from the decks): a macro whose body assigns to one of its parameters defines, at each CMACRO call,
+    /// the layer its argument names. Invented names.
+    #[test]
+    fn cmacro_output_parameters_define_layers() {
+        let top = deck(&[("t19.cal", "LAYER A_1 1\nDMACRO M_O p_in p_out {\n p_out = p_in OR p_in\n}\nCMACRO M_O A_1 B_OUT\nC_1 = B_OUT AND A_1\nCONNECT B_OUT A_1\n")]);
+        let (_, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert!(probs.is_empty(), "{probs:?}");
     }
 
     /// Rule: a name defined only in a branch the options leave out is an option setting, not a deck problem:
