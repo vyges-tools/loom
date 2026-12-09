@@ -42,6 +42,9 @@ pub struct Unsettled {
     /// tool can read. Their lines are not read (not reported as statements or problems); the count says how
     /// much of the deck went unread.
     pub encrypted: Vec<String>,
+    /// With encrypted blocks in the deck, the undefined-name findings: a name the readable text never defines
+    /// may be defined in an encrypted block, so these are not deck problems the reader can stand behind.
+    pub maybe_encrypted_names: Vec<String>,
     /// Files that are scripts (first line `#! tvf`): a Tcl program that writes rules. Each was read by running
     /// it (see [`run_script`]) and reading the rule text it wrote.
     pub scripts: Vec<String>,
@@ -769,6 +772,12 @@ pub fn undefined(stmts: &[Stmt], sy: &Symbols) -> Vec<String> {
             (Some(Tok::Word(_)), Some(Tok::Sym(e))) if e == "=" => &toks[2..],
             _ => toks,
         };
+        // statements whose words are device, model, property, net or function names and tolerances, not layers:
+        // TRACE PROPERTY, LVS ..., DFM FUNCTION definitions
+        let head: Vec<String> = toks.iter().take(2).filter_map(|t| if let Tok::Word(w) = t { Some(w.to_ascii_uppercase()) } else { None }).collect();
+        if matches!(head.first().map(String::as_str), Some("TRACE" | "LVS")) || head == ["DFM", "FUNCTION"] {
+            return;
+        }
         // after PRINT or RDB, the first word no symbol defines is the report file a DENSITY or NET AREA RATIO
         // writes; after NET (not NET AREA), words no symbol defines are net names (`NET L LVS_POWER_NAME`)
         let (mut file, mut nets) = (false, false);
@@ -841,7 +850,13 @@ pub fn read_deck(top: &Path, env: &HashMap<String, String>) -> std::io::Result<(
     let (lines, un) = preprocess(top, env)?;
     let (stmts, problems) = statements(&lines);
     let mut problems = [un.script_problems.clone(), problems].concat();
-    problems.extend(undefined(&stmts, &symbols(&stmts)));
+    let mut un = un;
+    let names = undefined(&stmts, &symbols(&stmts));
+    if un.encrypted.is_empty() {
+        problems.extend(names);
+    } else {
+        un.maybe_encrypted_names = names;
+    }
     Ok((stmts, un, problems))
 }
 
@@ -1155,6 +1170,21 @@ mod tests {
         assert_eq!(st.len(), 1, "{st:?}");
         let Stmt::Plain { toks, .. } = &st[0] else { panic!("{:?}", st[0]) };
         assert_eq!(toks, &tokens("LAYER L_3 1"));
+    }
+
+    /// Rule: TRACE PROPERTY, LVS and DFM FUNCTION statements name devices, models, properties and tolerances,
+    /// not layers; with encrypted blocks in the deck an undefined name may be defined in one, so it is set apart,
+    /// not reported as a problem. Invented names.
+    #[test]
+    fn device_statements_and_names_hidden_by_encryption() {
+        let top = deck(&[("t15.cal", "LAYER A_1 1\nDMACRO M_D dev_a {\nTRACE PROPERTY dev_a(m_x) l l TOL_V ABSOLUTE\n}\nLVS REDUCE dev_a(m_x) SERIES YES\nX_1 = A_1 OR B_9\n")]);
+        let (_, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert_eq!(probs.len(), 1, "{probs:?}");
+        assert!(probs[0].contains("B_9"), "{probs:?}");
+        let top = deck(&[("t16.cal", "LAYER A_1 1\n#DECRYPT 'zz\n#ENDCRYPT\nX_1 = A_1 OR B_9\n")]);
+        let (_, un, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert!(probs.is_empty(), "{probs:?}");
+        assert_eq!(un.maybe_encrypted_names.len(), 1, "{un:?}");
     }
 
     /// Rule: an encrypted block (`#DECRYPT` ... `#ENDCRYPT`) is readable only by the vendor tool: its lines
