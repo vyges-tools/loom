@@ -479,9 +479,28 @@ fn gather(lines: &[Line], i: &mut usize) -> (String, (String, usize)) {
     (s, at)
 }
 
+/// The byte position of the brace that closes the block in a statement holding more `}` than `{`: the first
+/// `}` where the running count goes below zero.
+fn closing_brace(s: &str) -> Option<usize> {
+    let mut n = 0i64;
+    for (k, c) in s.char_indices() {
+        match c {
+            '{' => n += 1,
+            '}' => {
+                n -= 1;
+                if n < 0 {
+                    return Some(k);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// A block body after its opener line: description lines (`@ ...`) and statements up to the matching `}`.
 /// Returns (description, body, closed).
-fn block_body(lines: &[Line], i: &mut usize) -> (Vec<String>, Vec<Vec<Tok>>, bool) {
+fn block_body(lines: &mut Vec<Line>, i: &mut usize) -> (Vec<String>, Vec<Vec<Tok>>, bool) {
     let (mut desc, mut body) = (Vec::new(), Vec::new());
     while *i < lines.len() {
         let t = lines[*i].text.trim();
@@ -494,7 +513,7 @@ fn block_body(lines: &[Line], i: &mut usize) -> (Vec<String>, Vec<Vec<Tok>>, boo
             *i += 1;
             continue;
         }
-        let (raw, _) = gather(lines, i);
+        let (raw, at) = gather(lines, i);
         // the block closes on this statement when it closes one brace more than it opens (`]}` after a
         // property block spanning lines, `X = A }`)
         let net: i64 = raw.chars().map(|c| match c {
@@ -503,6 +522,20 @@ fn block_body(lines: &[Line], i: &mut usize) -> (Vec<String>, Vec<Vec<Tok>>, boo
             _ => 0,
         }).sum();
         let ended = net < 0 && raw.ends_with('}');
+        // the block may close mid-line with a statement of the deck after the brace (`COPY A } NEXT ...`): the
+        // part before the closing brace ends the body, the rest goes back as a line of its own
+        if net < 0 && !ended {
+            if let Some(cut) = closing_brace(&raw) {
+                let (head, tail) = (raw[..cut].trim_end().to_string(), raw[cut + 1..].trim().to_string());
+                if !head.is_empty() {
+                    body.push(tokens(&head));
+                }
+                if !tail.is_empty() {
+                    lines.insert(*i, Line { file: at.0, no: at.1, text: tail });
+                }
+                return (desc, body, true);
+            }
+        }
         let st = if ended { raw[..raw.len() - 1].trim_end().to_string() } else { raw };
         if !st.is_empty() {
             body.push(tokens(&st));
@@ -555,6 +588,8 @@ fn macro_open(s: &str) -> Option<(String, Vec<String>, String)> {
 
 /// Stage 2: the active lines cut into statements, rule checks and macro definitions.
 pub fn statements(lines: &[Line]) -> (Vec<Stmt>, Vec<String>) {
+    let mut lines = lines.to_vec();
+    let lines = &mut lines;
     let mut out = Vec::new();
     let mut problems = Vec::new();
     let mut i = 0;
@@ -1227,6 +1262,17 @@ mod tests {
         assert_eq!(st.len(), 1, "{st:?}");
         let Stmt::Plain { toks, .. } = &st[0] else { panic!("{:?}", st[0]) };
         assert_eq!(toks, &tokens("LAYER L_3 1"));
+    }
+
+    /// Rule (from the decks): a rule check may close mid-line with a deck statement after its brace
+    /// (`COPY A_1 } ERC SELECT CHECK R_ONE`); the statement after the brace is the deck's, not the rule's.
+    /// Invented names.
+    #[test]
+    fn block_closing_mid_line() {
+        let top = deck(&[("t21.cal", "LAYER A_1 1\nR_ONE {@ text\n COPY A_1 } X_1 = A_1 OR A_1\nY_1 = X_1 AND A_1\n")]);
+        let (st, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert!(probs.is_empty(), "{probs:?}");
+        assert_eq!(st.len(), 4, "{st:?}");
     }
 
     /// Rule (from the decks): a macro whose body assigns to one of its parameters defines, at each CMACRO call,
