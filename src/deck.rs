@@ -659,6 +659,9 @@ fn name_like(w: &str) -> bool {
     w.contains('_')
 }
 
+/// What the undefined-name check reads of a statement: its label, expressions, local names and place.
+type StmtView<'a> = (String, Vec<&'a [Tok]>, &'a [String], &'a (String, usize));
+
 /// Stage 3c: names an expression uses that nothing defines. Expressions are the right side of an assignment
 /// and each statement of a rule or macro body (a macro's parameters are defined inside it); a device property
 /// block is not an expression. Only name-like words are judged (see [`name_like`]): a letters-only word is
@@ -699,7 +702,7 @@ pub fn undefined(stmts: &[Stmt], sy: &Symbols) -> Vec<String> {
     };
     let mut problems = Vec::new();
     for st in stmts {
-        let (what, bodies, local, at): (String, Vec<&[Tok]>, &[String], &(String, usize)) = match st {
+        let (what, bodies, local, at): StmtView = match st {
             Stmt::Plain { toks, at } if matches!(toks.get(1), Some(Tok::Sym(e)) if e == "=") => (String::new(), vec![&toks[..]], &[], at),
             Stmt::Plain { .. } => continue,
             Stmt::Rule { name, body, at, .. } => (format!(" rule {name}"), body.iter().map(|b| &b[..]).collect(), &[], at),
