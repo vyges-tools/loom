@@ -463,9 +463,16 @@ fn block_body(lines: &[Line], i: &mut usize) -> (Vec<String>, Vec<Vec<Tok>>, boo
             *i += 1;
             continue;
         }
-        let (st, _) = gather(lines, i);
-        let st = st.trim_end_matches('}').trim_end().to_string();
-        let ended = st.len() < lines[*i - 1].text.trim().len() && lines[*i - 1].text.trim().ends_with('}');
+        let (raw, _) = gather(lines, i);
+        // the block closes on this statement when it closes one brace more than it opens (`]}` after a
+        // property block spanning lines, `X = A }`)
+        let net: i64 = raw.chars().map(|c| match c {
+            '{' => 1,
+            '}' => -1,
+            _ => 0,
+        }).sum();
+        let ended = net < 0 && raw.ends_with('}');
+        let st = if ended { raw[..raw.len() - 1].trim_end().to_string() } else { raw };
         if !st.is_empty() {
             body.push(tokens(&st));
         }
@@ -1097,6 +1104,16 @@ mod tests {
         let (_, _, probs) = read_deck(&top, &env(&[])).unwrap();
         assert_eq!(probs.len(), 3, "`}}`, `[ ... ]` (joined while open) and `{{` each reported: {probs:?}");
         assert!(probs.iter().all(|p| p.contains("starts with")), "{probs:?}");
+    }
+
+    /// Rule (from the decks): a macro body may close on the line that ends a property block spanning lines
+    /// (`]}`); the statements after it are the deck's again. Invented names.
+    #[test]
+    fn block_closes_after_a_property_block_on_its_last_line() {
+        let top = deck(&[("t11.cal", "DMACRO P_A dev_a term_b rest_c {\n[\n   PROPERTY l, w\n   w = PERIM_CO( rest_c ,  term_b )\n   l = AREA( dev_a )/ w\n]}\nX_Y = A OR B\n")]);
+        let (st, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert!(probs.is_empty(), "{probs:?}");
+        assert_eq!(st.len(), 2, "{st:?}");
     }
 
     /// Rule (from the decks): `DMACRO name params... { body }` defines a macro: its body statements are layer
