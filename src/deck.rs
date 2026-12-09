@@ -653,10 +653,58 @@ pub fn signature(items: &[Item]) -> String {
     v.join(" ")
 }
 
+/// A word that cannot be an operation keyword: it holds a digit or an underscore (keywords are letters only).
+fn name_like(w: &str) -> bool {
+    w.chars().any(|c| c.is_ascii_digit() || c == '_')
+}
+
+/// Stage 3c: names an expression uses that nothing defines. Expressions are the right side of an assignment
+/// and each statement of a rule or macro body (a macro's parameters are defined inside it); a device property
+/// block is not an expression. Only name-like words are judged (see [`name_like`]): a letters-only word is
+/// indistinguishable from a keyword without a keyword list.
+pub fn undefined(stmts: &[Stmt], sy: &Symbols) -> Vec<String> {
+    let macros: std::collections::HashSet<&str> =
+        stmts.iter().filter_map(|st| if let Stmt::Macro { name, .. } = st { Some(name.as_str()) } else { None }).collect();
+    let expr = |toks: &[Tok], local: &[String], out: &mut Vec<String>| {
+        if matches!(toks.first(), Some(Tok::Sym(b)) if b == "[") {
+            return;
+        }
+        let body = match (toks.first(), toks.get(1)) {
+            (Some(Tok::Word(_)), Some(Tok::Sym(e))) if e == "=" => &toks[2..],
+            _ => toks,
+        };
+        for t in body {
+            let Tok::Word(w) = t else { continue };
+            let defined = sy.layers.contains(w) || sy.variables.contains(w) || macros.contains(w.as_str()) || local.contains(w);
+            if name_like(w) && !defined && !out.contains(w) {
+                out.push(w.clone());
+            }
+        }
+    };
+    let mut problems = Vec::new();
+    for st in stmts {
+        let (what, bodies, local, at): (String, Vec<&[Tok]>, &[String], &(String, usize)) = match st {
+            Stmt::Plain { toks, at } if matches!(toks.get(1), Some(Tok::Sym(e)) if e == "=") => (String::new(), vec![&toks[..]], &[], at),
+            Stmt::Plain { .. } => continue,
+            Stmt::Rule { name, body, at, .. } => (format!(" rule {name}"), body.iter().map(|b| &b[..]).collect(), &[], at),
+            Stmt::Macro { name, params, body, at } => (format!(" macro {name}"), body.iter().map(|b| &b[..]).collect(), &params[..], at),
+        };
+        let mut names: Vec<String> = Vec::new();
+        for b in bodies {
+            expr(b, local, &mut names);
+        }
+        for n in names {
+            problems.push(format!("{}:{}{what}: undefined name `{n}` (no LAYER, derived layer, VARIABLE or macro defines it)", at.0, at.1));
+        }
+    }
+    problems
+}
+
 /// The two stages in order.
 pub fn read_deck(top: &Path, env: &HashMap<String, String>) -> std::io::Result<(Vec<Stmt>, Unsettled, Vec<String>)> {
     let (lines, un) = preprocess(top, env)?;
-    let (stmts, problems) = statements(&lines);
+    let (stmts, mut problems) = statements(&lines);
+    problems.extend(undefined(&stmts, &symbols(&stmts)));
     Ok((stmts, un, problems))
 }
 
@@ -734,14 +782,14 @@ mod tests {
     fn parse_print_parse_round_trip() {
         let top = deck(&[(
             "rt.cal",
-            "LAYER M1 15\nLAYER MAP 15 DATATYPE == 2 1015 // a comment\nVARIABLE S 0.05\n\
+            "LAYER M1 15\nLAYER M2 16\nLAYER MAP 15 DATATYPE == 2 1015 // a comment\nVARIABLE S 0.05\n\
              X = (M1 AND\n  (M1 NOT M2)) INTERACT \"q n\" /* block */\n\
              R.1 { @ first line\n @ second line\n EXT X < S ABUT < 90 SINGULAR\n Y = SIZE X BY -0.01\n AREA Y < 1e-3\n}\n\
              R.2 { INT X <= 0.1 OPPOSITE }\n3PU_a = X OR M1\n",
         )]);
         let (a, _, problems) = read_deck(&top, &HashMap::new()).unwrap();
         assert!(problems.is_empty(), "{problems:?}");
-        assert_eq!(a.len(), 7, "{a:?}");
+        assert_eq!(a.len(), 8, "{a:?}");
         let (b, problems) = reread(&print(&a));
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(shape(&a), shape(&b), "printed:\n{}", print(&a));
@@ -955,14 +1003,37 @@ Z = A OR B
         assert_eq!(toks.last(), Some(&Tok::Sym("]".into())));
     }
 
+    /// Rule: a word in an expression that holds a digit or an underscore cannot be an operation keyword, so it
+    /// names an operand; when no LAYER, derived layer, VARIABLE or macro parameter defines it, the reader reports
+    /// it (an undefined layer would otherwise read as part of a keyword phrase and the rule go wrong silently).
+    #[test]
+    fn undefined_operand_names_are_problems() {
+        let top = deck(&[("t11.cal", "LAYER PO_LS 10
+LAYER M1 11
+VARIABLE S_1 0.1
+R {
+ X = AA_LS OR PO_LS
+ EXT X < S_1 ABUT<90
+}
+             DMACRO E LAY_A D {
+ ENC LAY_A M1 < D
+}
+Y = M1 AND M2_X
+")]);
+        let (_, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert_eq!(probs.len(), 2, "{probs:?}");
+        assert!(probs[0].contains("t11.cal:4 rule R") && probs[0].contains("`AA_LS`"), "{probs:?}");
+        assert!(probs[1].contains("t11.cal:11") && probs[1].contains("`M2_X`"), "{probs:?}");
+    }
+
     /// Rule: a closing brace on the last body line ends the rule; a name starting with a digit is a word.
     #[test]
     fn tokens_and_inline_close() {
-        let top = deck(&[("t4.cal", "R9 {\n  3PU_A NOT B }\nZ = C\n")]);
+        let top = deck(&[("t4.cal", "LAYER 3PU_A 1\nR9 {\n  3PU_A NOT B }\nZ = C\n")]);
         let (st, _, probs) = read_deck(&top, &env(&[])).unwrap();
         assert!(probs.is_empty(), "{probs:?}");
-        assert_eq!(st.len(), 2);
-        let Stmt::Rule { body, .. } = &st[0] else { panic!() };
+        assert_eq!(st.len(), 3);
+        let Stmt::Rule { body, .. } = &st[1] else { panic!() };
         assert_eq!(body[0], vec![Tok::Word("3PU_A".into()), Tok::Word("NOT".into()), Tok::Word("B".into())]);
     }
 }
