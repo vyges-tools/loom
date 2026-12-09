@@ -155,9 +155,11 @@ impl Arc {
 /// - a TRANSITION's sigma is found the same way, but only the reported slew carries it: the next
 ///   stage's tables are looked up at the slew's mean;
 /// - `mean_shift` and `skewness` are used only by its skew-normal mode, not by `normal`;
-/// - a CONSTRAINT's tables are looked up under a misspelled group name in the reference
-///   (`ocv_sigma_rise_constraiint`), so a library's correctly named constraint sigma never
-///   reaches its checks. This reader keeps them under the Liberty names.
+/// - a CONSTRAINT's tables (`ocv_*_{rise,fall}_constraint`) are read for a check arc and its
+///   margin carries their standard deviation the same way as a delay (`std_dev`, else the sigma
+///   of the analysis), from the b6cfa691 pin (OpenSTA 9646e5c). Until then the reference looked
+///   them up under a misspelled group name, so no check had a sigma at the older pins. This
+///   reader keeps them under the Liberty names.
 #[derive(Debug, Clone, Default)]
 pub struct Lvf {
     pub sigma_early: Table,
@@ -207,8 +209,9 @@ pub struct Constraint {
     /// The pin the check is made against (`related_pin`), as written: a cell with two clock
     /// pins (a dual-port SRAM) checks each data pin against its own.
     pub related_pin: String,
-    /// LVF for the check, `[rise, fall]`: `ocv_*_{rise,fall}_constraint`. Read and kept; see
-    /// [`Lvf`] for why a timer matching the reference does not apply it.
+    /// LVF for the check, `[rise, fall]`: `ocv_*_{rise,fall}_constraint`. Read and kept; a POCV
+    /// timer matching the reference at the b6cfa691 pin or later applies it to the check margin
+    /// (see [`Lvf`]; older pins never read it).
     pub lvf: [Lvf; 2],
 }
 
