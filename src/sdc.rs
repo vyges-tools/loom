@@ -5828,6 +5828,32 @@ mod exception_check_tests {
             assert!(s.rejected.iter().all(|r| !r.contains("is not an option of")), "{line}: {:?}", s.rejected);
         }
     }
+    /// Rule (the reference since OpenSTA 66b6210, parallaxsw/OpenSTA#581): the annotation
+    /// commands (`set_assigned_transition`, `_delay`, `_check` and their `unset_assigned_*`) apply
+    /// to the CURRENT MODE, as an SDC command does, and no longer take `-scene`; their parse
+    /// refuses any option they do not have, so a `-scene` (or `-corner`) fails the command. Their
+    /// own options still read.
+    #[test]
+    fn an_annotation_command_with_a_scene_is_refused() {
+        for line in [
+            "set_assigned_transition -scene ss 0.1 [get_ports din]",
+            "set_assigned_delay -cell -scene ss -from u1/A -to u1/Z 0.1",
+            "set_assigned_check -setup -scene ss -from r/CK -to r/D 0.1",
+        ] {
+            let s = Sdc::parse(line).unwrap();
+            assert_eq!(s.rejected.len(), 1, "{line}: {:?}", s.rejected);
+            assert!(s.rejected[0].contains("-scene is not an option of"), "{line}: {:?}", s.rejected);
+        }
+        for line in [
+            "set_assigned_transition -max -rise 0.1 [get_ports din]",
+            "set_assigned_delay -cell -from u1/A -to u1/Z 0.1",
+            "set_assigned_check -setup -clock rise -from r/CK -to r/D 0.1",
+        ] {
+            let s = Sdc::parse(line).unwrap();
+            assert!(s.rejected.iter().all(|r| !r.contains("is not an option of")), "{line}: {:?}", s.rejected);
+        }
+    }
+
     /// The reference's `read_sdc` stops at a command it does not know (`invalid command name`)
     /// or an abbreviation of several (`Ambiguous command name`): its unknown handler resolves a
     /// word only to the ONE global command it begins. Measured 2026-10-31: `derive_pll_clocks`

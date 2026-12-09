@@ -39,6 +39,11 @@ pub(crate) const FLAGS: &[(&str, &[&str], &[&str])] = &[
     ("get_pins", &["-hsc", "-of_objects", "-filter"], &["-hierarchical", "-regexp", "-nocase", "-quiet"]),
     ("get_ports", &["-of_objects", "-filter"], &["-regexp", "-nocase", "-quiet"]),
     ("group_path", &["-name", "-weight", "-critical_range", "-from", "-rise_from", "-fall_from", "-to", "-rise_to", "-fall_to", "-comment"], &["-default"]),
+    // the annotation commands, `sdc/Sdc.tcl` since the pin moved them there; no `-scene` (an
+    // annotation is the current mode's, as an SDC command's is), so `-scene` fails the command
+    ("set_assigned_check", &["-from", "-to", "-clock", "-cond"], &["-setup", "-hold", "-recovery", "-removal", "-rise", "-fall", "-max", "-min"]),
+    ("set_assigned_delay", &["-from", "-to"], &["-cell", "-net", "-rise", "-fall", "-max", "-min"]),
+    ("set_assigned_transition", &[], &["-rise", "-fall", "-max", "-min"]),
     ("set_clock_gating_check", &["-setup", "-hold"], &["-rise", "-fall", "-high", "-low"]),
     ("set_clock_groups", &["-name", "-comment"], &["-logically_exclusive", "-physically_exclusive", "-asynchronous", "-allow_paths"]),
     ("set_clock_latency", &["-clock"], &["-rise", "-fall", "-min", "-max", "-source", "-late", "-early"]),
@@ -74,6 +79,9 @@ pub(crate) const FLAGS: &[(&str, &[&str], &[&str])] = &[
     ("set_voltage", &["-min", "-object_list"], &[]),
     ("set_wire_load_model", &["-name", "-library"], &["-min", "-max"]),
     ("set_wire_load_selection_group", &["-library"], &["-min", "-max"]),
+    ("unset_assigned_check", &["-from", "-to", "-clock", "-cond"], &["-setup", "-hold", "-recovery", "-removal", "-rise", "-fall", "-max", "-min"]),
+    ("unset_assigned_delay", &["-from", "-to"], &["-cell", "-net", "-rise", "-fall", "-max", "-min"]),
+    ("unset_assigned_slew", &[], &["-rise", "-fall", "-max", "-min"]),
     ("unset_clock_groups", &["-name"], &["-logically_exclusive", "-physically_exclusive", "-asynchronous", "-all"]),
     ("unset_clock_latency", &["-clock"], &["-source"]),
     ("unset_clock_uncertainty", &["-from", "-rise_from", "-fall_from", "-to", "-rise_to", "-fall_to"], &["-rise", "-fall", "-setup", "-hold"]),
