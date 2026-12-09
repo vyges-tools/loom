@@ -42,6 +42,10 @@ pub struct Unsettled {
 pub enum Stmt {
     /// A rule check: its name, description lines, and the statements of its body.
     Rule { name: String, desc: Vec<String>, body: Vec<Vec<Tok>>, at: (String, usize) },
+    /// A macro definition `DMACRO name params... { body }`: its name, parameter names and body statements
+    /// (layer operations, or a device property block `[ PROPERTY ... ]`), expanded where `CMACRO name args`
+    /// calls it.
+    Macro { name: String, params: Vec<String>, body: Vec<Vec<Tok>>, at: (String, usize) },
     /// Any other statement, as tokens (`LAYER ...`, `X = ...`, specification statements).
     Plain { toks: Vec<Tok>, at: (String, usize) },
 }
@@ -324,18 +328,72 @@ pub fn tokens(s: &str) -> Vec<Tok> {
 }
 
 fn opens(s: &str) -> i64 {
-    // parentheses outside quoted strings
-    let mut d = 0;
+    depth(s).0
+}
+
+/// Open parentheses and open square brackets of a statement's text, outside quoted strings.
+fn depth(s: &str) -> (i64, i64) {
+    let (mut p, mut b) = (0, 0);
     let mut in_str = false;
     for c in s.chars() {
         match c {
             '"' => in_str = !in_str,
-            '(' if !in_str => d += 1,
-            ')' if !in_str => d -= 1,
+            '(' if !in_str => p += 1,
+            ')' if !in_str => p -= 1,
+            '[' if !in_str => b += 1,
+            ']' if !in_str => b -= 1,
             _ => {}
         }
     }
-    d
+    (p, b)
+}
+
+/// Collect one statement starting at line `i`, joining lines while a parenthesis or a square bracket is open.
+/// A line starting `}` ends an open parenthesis (it closes the enclosing block), but not an open bracket: a
+/// property block `[ ... ]` holds its own braced `IF (...) { ... } ELSE { ... }` branches.
+fn gather(lines: &[Line], i: &mut usize) -> (String, (String, usize)) {
+    let at = (lines[*i].file.clone(), lines[*i].no);
+    let mut s = lines[*i].text.trim().to_string();
+    loop {
+        let (p, b) = depth(&s);
+        let Some(next) = lines.get(*i + 1).map(|l| l.text.trim()) else { break };
+        if !(b > 0 || (p > 0 && !next.starts_with('}'))) {
+            break;
+        }
+        *i += 1;
+        s.push(' ');
+        s.push_str(next);
+    }
+    *i += 1;
+    (s, at)
+}
+
+/// A block body after its opener line: description lines (`@ ...`) and statements up to the matching `}`.
+/// Returns (description, body, closed).
+fn block_body(lines: &[Line], i: &mut usize) -> (Vec<String>, Vec<Vec<Tok>>, bool) {
+    let (mut desc, mut body) = (Vec::new(), Vec::new());
+    while *i < lines.len() {
+        let t = lines[*i].text.trim();
+        if t == "}" {
+            *i += 1;
+            return (desc, body, true);
+        }
+        if let Some(d) = t.strip_prefix('@') {
+            desc.push(d.trim().to_string());
+            *i += 1;
+            continue;
+        }
+        let (st, _) = gather(lines, i);
+        let st = st.trim_end_matches('}').trim_end().to_string();
+        let ended = st.len() < lines[*i - 1].text.trim().len() && lines[*i - 1].text.trim().ends_with('}');
+        if !st.is_empty() {
+            body.push(tokens(&st));
+        }
+        if ended {
+            return (desc, body, true);
+        }
+    }
+    (desc, body, false)
 }
 
 /// The rule-check opener `NAME {` (optionally followed by an `@` description on the same line).
@@ -366,25 +424,46 @@ fn rule_open(s: &str) -> Option<(String, Rest)> {
     }))
 }
 
-/// Stage 2: the active lines cut into statements and rule checks.
+/// `DMACRO name params... {` (a body statement may follow the brace): name, parameters, the rest after `{`.
+fn macro_open(s: &str) -> Option<(String, Vec<String>, String)> {
+    let (head, rest) = s.split_once('{')?;
+    let mut w = head.split_whitespace();
+    if !w.next()?.eq_ignore_ascii_case("DMACRO") {
+        return None;
+    }
+    let name = w.next()?.to_string();
+    Some((name, w.map(String::from).collect(), rest.trim().to_string()))
+}
+
+/// Stage 2: the active lines cut into statements, rule checks and macro definitions.
 pub fn statements(lines: &[Line]) -> (Vec<Stmt>, Vec<String>) {
     let mut out = Vec::new();
     let mut problems = Vec::new();
     let mut i = 0;
-    // collect one statement starting at line i, joining lines while a parenthesis is open
-    let gather = |i: &mut usize| -> (String, (String, usize)) {
-        let at = (lines[*i].file.clone(), lines[*i].no);
-        let mut s = lines[*i].text.trim().to_string();
-        while opens(&s) > 0 && *i + 1 < lines.len() && !lines[*i + 1].text.trim().starts_with('}') {
-            *i += 1;
-            s.push(' ');
-            s.push_str(lines[*i].text.trim());
-        }
-        *i += 1;
-        (s, at)
-    };
     while i < lines.len() {
         let s = lines[i].text.trim();
+        if let Some((name, params, rest)) = macro_open(s) {
+            let at = (lines[i].file.clone(), lines[i].no);
+            i += 1;
+            let (desc, body, closed) = match rest.strip_suffix('}') {
+                Some(st) => (Vec::new(), if st.trim().is_empty() { Vec::new() } else { vec![tokens(st)] }, true),
+                None => {
+                    let (d, mut b, c) = block_body(lines, &mut i);
+                    if !rest.is_empty() {
+                        b.insert(0, tokens(&rest));
+                    }
+                    (d, b, c)
+                }
+            };
+            if !desc.is_empty() {
+                problems.push(format!("{}:{} macro {name}: description lines in a macro body", at.0, at.1));
+            }
+            if !closed {
+                problems.push(format!("{}:{} macro {name}: no closing brace", at.0, at.1));
+            }
+            out.push(Stmt::Macro { name, params, body, at });
+            continue;
+        }
         // `NAME {` on one line, or `NAME` alone with the brace opening the next line
         let next_brace = lines.get(i + 1).map(|l| l.text.trim()).filter(|n| rule_name(s) && n.starts_with('{'));
         let opener = match next_brace {
@@ -412,32 +491,11 @@ pub fn statements(lines: &[Line]) -> (Vec<Stmt>, Vec<String>) {
                 }
             }
             i += used;
-            if closed {
-                out.push(Stmt::Rule { name, desc, body, at });
-                continue;
-            }
-            while i < lines.len() {
-                let t = lines[i].text.trim();
-                if t == "}" {
-                    i += 1;
-                    closed = true;
-                    break;
-                }
-                if let Some(d) = t.strip_prefix('@') {
-                    desc.push(d.trim().to_string());
-                    i += 1;
-                    continue;
-                }
-                let (st, _) = gather(&mut i);
-                let st = st.trim_end_matches('}').trim_end().to_string();
-                let ended = st.len() < lines[i - 1].text.trim().len() && lines[i - 1].text.trim().ends_with('}');
-                if !st.is_empty() {
-                    body.push(tokens(&st));
-                }
-                if ended {
-                    closed = true;
-                    break;
-                }
+            if !closed {
+                let (d, b, c) = block_body(lines, &mut i);
+                desc.extend(d);
+                body.extend(b);
+                closed = c;
             }
             if !closed {
                 problems.push(format!("{}:{} rule {name}: no closing brace", at.0, at.1));
@@ -445,11 +503,27 @@ pub fn statements(lines: &[Line]) -> (Vec<Stmt>, Vec<String>) {
             out.push(Stmt::Rule { name, desc, body, at });
             continue;
         }
-        let (st, at) = gather(&mut i);
-        if opens(&st) != 0 {
+        let (mut st, at) = gather(lines, &mut i);
+        // a DEVICE statement's property block may start on the next line: `DEVICE ...` then `[ PROPERTY ... ]`
+        if st.split_whitespace().next().is_some_and(|h| h.eq_ignore_ascii_case("DEVICE"))
+            && lines.get(i).is_some_and(|l| l.text.trim().starts_with('['))
+        {
+            let (more, _) = gather(lines, &mut i);
+            st.push(' ');
+            st.push_str(&more);
+        }
+        let (p, b) = depth(&st);
+        if p != 0 {
             problems.push(format!("{}:{} unbalanced parentheses", at.0, at.1));
         }
-        out.push(Stmt::Plain { toks: tokens(&st), at });
+        if b != 0 {
+            problems.push(format!("{}:{} unbalanced square brackets", at.0, at.1));
+        }
+        let toks = tokens(&st);
+        if let Some(Tok::Sym(h)) = toks.first().filter(|t| matches!(t, Tok::Sym(h) if ["[", "]", "{", "}"].contains(&h.as_str()))) {
+            problems.push(format!("{}:{} statement starts with `{h}`: not a statement the reader knows", at.0, at.1));
+        }
+        out.push(Stmt::Plain { toks, at });
     }
     (out, problems)
 }
@@ -484,7 +558,7 @@ pub fn symbols(stmts: &[Stmt]) -> Symbols {
     for st in stmts {
         match st {
             Stmt::Plain { toks, .. } => take(toks),
-            Stmt::Rule { body, .. } => body.iter().for_each(|t| take(t)),
+            Stmt::Rule { body, .. } | Stmt::Macro { body, .. } => body.iter().for_each(|t| take(t)),
         }
     }
     sy
@@ -610,6 +684,13 @@ mod tests {
         for st in stmts {
             match st {
                 Stmt::Plain { toks, .. } => out += &format!("{}\n", line(toks)),
+                Stmt::Macro { name, params, body, .. } => {
+                    out += &format!("DMACRO {name} {} {{\n", params.join(" "));
+                    for b in body {
+                        out += &format!("{}\n", line(b));
+                    }
+                    out += "}\n";
+                }
                 Stmt::Rule { name, desc, body, .. } => {
                     out += &format!("{name} {{\n");
                     for d in desc {
@@ -635,6 +716,7 @@ mod tests {
             .map(|st| match st {
                 Stmt::Plain { toks, .. } => (None, &[][..], vec![&toks[..]]),
                 Stmt::Rule { name, desc, body, .. } => (Some(name.as_str()), &desc[..], body.iter().map(|b| &b[..]).collect()),
+                Stmt::Macro { name, params, body, .. } => (Some(name.as_str()), &params[..], body.iter().map(|b| &b[..]).collect()),
             })
             .collect()
     }
@@ -804,6 +886,73 @@ mod tests {
         assert_eq!((name.as_str(), desc.len(), body.len(), at.1), ("erc_a", 1, 1, 2));
         let Stmt::Rule { name, desc, body, .. } = &st[2] else { panic!("{:?}", st[2]) };
         assert_eq!((name.as_str(), desc[0].as_str(), body.len()), ("erc_b", "second", 1));
+    }
+
+    /// Rule: a statement cannot start with a bracket or a brace; one that does is text the reader did not
+    /// take in (a body whose opener it missed) and is reported, never dropped silently.
+    #[test]
+    fn statements_starting_with_a_bracket_or_brace_are_problems() {
+        let top = deck(&[("t8.cal", "X = A
+}
+[ PROPERTY W
+]
+{ Y = B }
+")]);
+        let (_, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert_eq!(probs.len(), 3, "`}}`, `[ ... ]` (joined while open) and `{{` each reported: {probs:?}");
+        assert!(probs.iter().all(|p| p.contains("starts with")), "{probs:?}");
+    }
+
+    /// Rule (from the decks): `DMACRO name params... { body }` defines a macro: its body statements are layer
+    /// operations or a device property block, read as statements of the macro, not of the deck.
+    #[test]
+    fn dmacro_is_read_as_a_macro() {
+        let top = deck(&[("t9.cal", "DMACRO M_ENC LAY_A LAY_B D {
+ X = LAY_A INSIDE EDGE LAY_B
+ ENC LAY_A X < D
+}
+             DMACRO P_W seed sd {
+  [PROPERTY W,L
+  W = PERIM_CO(seed,sd)/2
+  L = AREA(seed)/W
+  ]
+}
+R { CMACRO M_ENC A B 0.1 }
+")]);
+        let (st, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert!(probs.is_empty(), "{probs:?}");
+        assert_eq!(st.len(), 3, "{st:?}");
+        let Stmt::Macro { name, params, body, at } = &st[0] else { panic!("{:?}", st[0]) };
+        assert_eq!((name.as_str(), params.len(), body.len(), at.1), ("M_ENC", 3, 2, 1));
+        let Stmt::Macro { name, body, .. } = &st[1] else { panic!("{:?}", st[1]) };
+        assert_eq!((name.as_str(), body.len()), ("P_W", 1), "the property block is one statement");
+        assert_eq!(body[0].first(), Some(&Tok::Sym("[".into())));
+        let (b, problems) = reread(&print(&st));
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(shape(&st), shape(&b));
+    }
+
+    /// Rule (from the decks): a DEVICE statement's property block `[ PROPERTY ... ]` may start on the next line
+    /// and span lines, holding braced `IF (...) { ... } ELSE { ... }` branches; the whole block belongs to the
+    /// DEVICE statement.
+    #[test]
+    fn device_property_block_on_following_lines() {
+        let top = deck(&[("t10.cal", "DEVICE D(d1) dio A(POS) B(NEG)
+   [PROPERTY A, P
+   A = area(B)
+   IF (A == 0) {
+ P = 0
+ }ELSE{
+ P = perimeter(B)
+ }
+   ]
+Z = A OR B
+")]);
+        let (st, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert!(probs.is_empty(), "{probs:?}");
+        assert_eq!(st.len(), 2, "{st:?}");
+        let Stmt::Plain { toks, .. } = &st[0] else { panic!() };
+        assert_eq!(toks.last(), Some(&Tok::Sym("]".into())));
     }
 
     /// Rule: a closing brace on the last body line ends the rule; a name starting with a digit is a word.
