@@ -1027,6 +1027,16 @@ mod tests {
         assert!(st.iter().any(|s| matches!(s, Stmt::Rule { name, .. } if name == "R.no")), "the option reaches the script");
     }
 
+    /// Rule (from the tool's own expansion of a public script deck, compared line by line): `@` writes its
+    /// words in Tcl list form, so a braced word keeps its braces and a lone bracket comes out quoted.
+    #[test]
+    fn script_description_words_in_list_form() {
+        let top = deck(&[("t15.cal", "#! tvf\nnamespace import tvf::*\nRULECHECK A {\n@ inside the {SIZE x BY 2um} area \\[ a > 2 \\]\nOUTLAYER M1\n}\n")]);
+        let (st, _, _) = read_deck(&top, &env(&[])).unwrap();
+        let Stmt::Rule { desc, .. } = &st[0] else { panic!("{st:?}") };
+        assert_eq!(desc, &["inside the {SIZE x BY 2um} area {[} a > 2 \\]"]);
+    }
+
     /// Rule: what a script run cannot do is a problem with its place, never a silent gap: a command the
     /// reader does not have, a tool package, and a script error (the text written before it is still read).
     #[test]

@@ -101,9 +101,10 @@ namespace eval ::tvf {
         ::vyges_tvf::emit [::vyges_tvf::words $args]
     }
 
-    # @ text...: a rule check's description line.
+    # @ text...: a rule check's description line, its words written in Tcl list form (a braced word keeps
+    # its braces, a lone bracket is quoted): the tool's own expansion of a public deck writes them so.
     proc @ {args} {
-        ::vyges_tvf::emit "@ [::vyges_tvf::words $args]"
+        ::vyges_tvf::emit "@ $args"
     }
 
     # // text...: a comment line of the rule text (written, and dropped by the reader as any comment).
