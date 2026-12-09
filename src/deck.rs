@@ -45,6 +45,11 @@ pub struct Unsettled {
     /// With encrypted blocks in the deck, the undefined-name findings: a name the readable text never defines
     /// may be defined in an encrypted block, so these are not deck problems the reader can stand behind.
     pub maybe_encrypted_names: Vec<String>,
+    /// Names defined (`name = ...`, `LAYER name`, `VARIABLE name`) only on lines a directive left out under the
+    /// options given: an undefined name among them is an option setting, not a deck or reader fault.
+    pub inactive_defs: std::collections::BTreeSet<String>,
+    /// The undefined-name findings whose name is defined only on lines the options left out.
+    pub option_names: Vec<String>,
     /// Files that are scripts (first line `#! tvf`): a Tcl program that writes rules. Each was read by running
     /// it (see [`run_script`]) and reading the rule text it wrote.
     pub scripts: Vec<String>,
@@ -270,6 +275,16 @@ impl Pre<'_> {
                 continue;
             }
             if !act {
+                let w: Vec<&str> = s.split_whitespace().take(3).collect();
+                match w.as_slice() {
+                    [n, "=", ..] => {
+                        self.un.inactive_defs.insert(n.to_string());
+                    }
+                    [h, n, ..] if h.eq_ignore_ascii_case("LAYER") || h.eq_ignore_ascii_case("VARIABLE") || h.eq_ignore_ascii_case("DMACRO") => {
+                        self.un.inactive_defs.insert(n.to_string());
+                    }
+                    _ => {}
+                }
                 continue;
             }
             let head = s.split_whitespace().next().unwrap_or("");
@@ -789,7 +804,11 @@ pub fn undefined(stmts: &[Stmt], sy: &Symbols) -> Vec<String> {
             match t {
                 Tok::Sym(b) if b == "[" => {
                     depth += 1;
-                    let program = device || matches!(body.get(k + 1), Some(Tok::Word(p)) if p.eq_ignore_ascii_case("PROPERTY"));
+                    // a property program: in a device statement, opening with PROPERTY, or opening with an
+                    // assignment `[ name = ... ]` (DFM PROPERTY's property definitions)
+                    let program = device
+                        || matches!(body.get(k + 1), Some(Tok::Word(p)) if p.eq_ignore_ascii_case("PROPERTY"))
+                        || matches!((body.get(k + 1), body.get(k + 2)), (Some(Tok::Word(_)), Some(Tok::Sym(e))) if e == "=");
                     if skip_at.is_none() && program {
                         skip_at = Some(depth);
                     }
@@ -845,6 +864,12 @@ pub fn undefined(stmts: &[Stmt], sy: &Symbols) -> Vec<String> {
     problems
 }
 
+/// Split undefined-name findings into those whose name the options left out of the deck (defined only on
+/// inactive lines) and the rest.
+pub fn split_option_names(found: Vec<String>, inactive: &std::collections::BTreeSet<String>) -> (Vec<String>, Vec<String>) {
+    found.into_iter().partition(|p| p.split('`').nth(1).is_some_and(|n| inactive.contains(n)))
+}
+
 /// The two stages in order.
 pub fn read_deck(top: &Path, env: &HashMap<String, String>) -> std::io::Result<(Vec<Stmt>, Unsettled, Vec<String>)> {
     let (lines, un) = preprocess(top, env)?;
@@ -852,6 +877,8 @@ pub fn read_deck(top: &Path, env: &HashMap<String, String>) -> std::io::Result<(
     let mut problems = [un.script_problems.clone(), problems].concat();
     let mut un = un;
     let names = undefined(&stmts, &symbols(&stmts));
+    let (opt, names) = split_option_names(names, &un.inactive_defs);
+    un.option_names = opt;
     if un.encrypted.is_empty() {
         problems.extend(names);
     } else {
@@ -1170,6 +1197,27 @@ mod tests {
         assert_eq!(st.len(), 1, "{st:?}");
         let Stmt::Plain { toks, .. } = &st[0] else { panic!("{:?}", st[0]) };
         assert_eq!(toks, &tokens("LAYER L_3 1"));
+    }
+
+    /// Rule: a name defined only in a branch the options leave out is an option setting, not a deck problem:
+    /// its uses are set apart. Invented names.
+    #[test]
+    fn names_defined_only_under_unset_options() {
+        let top = deck(&[("t18.cal", "LAYER A_1 1\n#IFDEF $OPT_Z\nX_1 = A_1 OR A_1\n#ENDIF\nY_1 = X_1 AND A_1\nZ_1 = B_9 OR A_1\n")]);
+        let (_, un, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert_eq!(probs.len(), 1, "{probs:?}");
+        assert!(probs[0].contains("B_9"), "{probs:?}");
+        assert_eq!(un.option_names.len(), 1, "{un:?}");
+    }
+
+    /// Rule (from the decks): a bracket opening with an assignment (`[ p_n = AREA(A_1) ]`, DFM PROPERTY's
+    /// property definitions) is a property program: the name it assigns is a property, not a layer. Invented.
+    #[test]
+    fn bracket_assignments_are_property_programs() {
+        let top = deck(&[("t17.cal", "LAYER A_1 1\nX_1 = DFM PROPERTY A_1 [ p_n = AREA(A_1) ]\n   [ q_n = p_n * 2 ]\nY_1 = INT [ B_9 ] < 0.1\n")]);
+        let (_, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert_eq!(probs.len(), 1, "{probs:?}");
+        assert!(probs[0].contains("B_9"), "{probs:?}");
     }
 
     /// Rule: TRACE PROPERTY, LVS and DFM FUNCTION statements name devices, models, properties and tolerances,
