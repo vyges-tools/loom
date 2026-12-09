@@ -1980,7 +1980,7 @@ pub(crate) fn generate(master: &SdcClock, g: &GeneratedClock) -> Option<(f64, Ve
 }
 
 /// The commands the reference knows where `read_sdc` evaluates a file, observed on the pinned
-/// reference (`info commands`; regenerated at the b6cfa691 pin on 2026-12-09): `resolve.txt` is what a command word resolves against
+/// reference (`info commands`; regenerated at the fc75757061 pin on 2026-12-09): `resolve.txt` is what a command word resolves against
 /// (the file runs in namespace `sta`: its commands, then global), `global.txt` the global
 /// namespace alone, which is all the reference's abbreviation fallback searches. Regenerate on a
 /// repin.
@@ -5691,6 +5691,13 @@ mod known_command_tests {
         for c in ["set_place_config", "max_fanout_min_slack", "max_fanout_min_slack_limit", "set_arc_delay", "set_assigned_delay1"] {
             assert!(!is_command(c), "{c}");
         }
+    }
+
+    /// Observed (`info commands` on the fc75757061 nightly): OpenROAD #12180 adds `repair_power`,
+    /// global and in the `sta` namespace's view; nothing else changed against b6cfa691.
+    #[test]
+    fn the_fc75757061_pins_commands_are_the_ones_known() {
+        assert!(is_command("repair_power"));
     }
 }
 

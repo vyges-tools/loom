@@ -1048,6 +1048,7 @@ repair_clock_inverters
 repair_clock_nets
 repair_design
 repair_pdn_vias
+repair_power
 repair_tie_fanout
 repair_timing
 replace_arith_modules
