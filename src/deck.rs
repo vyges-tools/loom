@@ -38,6 +38,10 @@ pub struct Unsettled {
     pub missing_includes: Vec<String>,
     /// Directives left open at the end of a file (an `#IFDEF` without its `#ENDIF`).
     pub unclosed: Vec<String>,
+    /// Encrypted blocks (`#DECRYPT` ... `#ENDCRYPT`), each as `file:line` of its start: text only the vendor
+    /// tool can read. Their lines are not read (not reported as statements or problems); the count says how
+    /// much of the deck went unread.
+    pub encrypted: Vec<String>,
     /// Files that are scripts (first line `#! tvf`): a Tcl program that writes rules. Each was read by running
     /// it (see [`run_script`]) and reading the rule text it wrote.
     pub scripts: Vec<String>,
@@ -202,8 +206,17 @@ impl Pre<'_> {
     fn lines(&mut self, name: &str, raw: impl Iterator<Item = (String, usize, String)>, top: bool) -> std::io::Result<()> {
         // (parent active, this branch taken)
         let mut stack: Vec<(bool, bool)> = Vec::new();
-        let (mut act, mut depth, mut in_block) = (true, 0i64, false);
+        let (mut act, mut depth, mut in_block, mut crypt) = (true, 0i64, false, false);
         for (file, no, raw) in raw {
+            // an encrypted block: skipped whole, to its #ENDCRYPT (its payload may hold anything, comment marks
+            // included)
+            if crypt || raw.trim_start().get(..8).is_some_and(|h| h.eq_ignore_ascii_case("#DECRYPT")) {
+                if !crypt && act {
+                    self.un.encrypted.push(format!("{file}:{no}"));
+                }
+                crypt = !raw.trim_start().get(..9).is_some_and(|h| h.eq_ignore_ascii_case("#ENDCRYPT"));
+                continue;
+            }
             let line = strip_comments(&raw, &mut in_block);
             let s = line.trim();
             if s.is_empty() {
@@ -1129,6 +1142,17 @@ mod tests {
         let (_, _, probs) = read_deck(&top, &env(&[])).unwrap();
         assert_eq!(probs.len(), 3, "`}}`, `[ ... ]` (joined while open) and `{{` each reported: {probs:?}");
         assert!(probs.iter().all(|p| p.contains("starts with")), "{probs:?}");
+    }
+
+    /// Rule: an encrypted block (`#DECRYPT` ... `#ENDCRYPT`) is readable only by the vendor tool: its lines
+    /// are skipped and the block counted, not read as statements with unbalanced brackets. Invented payload.
+    #[test]
+    fn encrypted_blocks_are_counted_not_read() {
+        let top = deck(&[("t13.cal", "LAYER A 1\n#DECRYPT 'x[(]9!\n![[(\"q\n(]]//*z\n#ENDCRYPT\nX = A OR A\n")]);
+        let (st, un, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert!(probs.is_empty(), "{probs:?}");
+        assert_eq!(st.len(), 2, "{st:?}");
+        assert_eq!(un.encrypted.len(), 1, "{un:?}");
     }
 
     /// Rule (from the decks): a macro body may close on the line that ends a property block spanning lines
