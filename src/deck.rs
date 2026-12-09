@@ -759,7 +759,32 @@ pub fn undefined(stmts: &[Stmt], sy: &Symbols) -> Vec<String> {
         // after PRINT or RDB, the first word no symbol defines is the report file a DENSITY or NET AREA RATIO
         // writes; after NET (not NET AREA), words no symbol defines are net names (`NET L LVS_POWER_NAME`)
         let (mut file, mut nets) = (false, false);
+        // a bracket of a device statement (LVS ..., DEVICE, TRACE PROPERTY) or one opening with PROPERTY holds a
+        // property program: its names are properties and its own locals, not layers
+        let device = matches!(body.first(), Some(Tok::Word(h)) if ["LVS", "DEVICE", "TRACE"].iter().any(|d| h.eq_ignore_ascii_case(d)));
+        let (mut depth, mut skip_at) = (0usize, None::<usize>);
         for (k, t) in body.iter().enumerate() {
+            match t {
+                Tok::Sym(b) if b == "[" => {
+                    depth += 1;
+                    let program = device || matches!(body.get(k + 1), Some(Tok::Word(p)) if p.eq_ignore_ascii_case("PROPERTY"));
+                    if skip_at.is_none() && program {
+                        skip_at = Some(depth);
+                    }
+                    continue;
+                }
+                Tok::Sym(b) if b == "]" => {
+                    if skip_at == Some(depth) {
+                        skip_at = None;
+                    }
+                    depth = depth.saturating_sub(1);
+                    continue;
+                }
+                _ => {}
+            }
+            if skip_at.is_some() {
+                continue;
+            }
             let Tok::Word(w) = t else { continue };
             let defined = sy.layers.contains(w) || sy.variables.contains(w) || macros.contains(w.as_str()) || local.contains(w);
             if w.eq_ignore_ascii_case("PRINT") || w.eq_ignore_ascii_case("RDB") {
@@ -1114,6 +1139,17 @@ mod tests {
         let (st, _, probs) = read_deck(&top, &env(&[])).unwrap();
         assert!(probs.is_empty(), "{probs:?}");
         assert_eq!(st.len(), 2, "{st:?}");
+    }
+
+    /// Rule (from the decks): the bracket of a device statement (LVS PROPERTY / LVS REDUCE, DEVICE, TRACE
+    /// PROPERTY), or a bracket opening with PROPERTY, holds a property program whose names are its own; a
+    /// layer-expression bracket (`INT [ L ] ...`) is still checked. Invented names.
+    #[test]
+    fn property_programs_are_not_layer_expressions() {
+        let top = deck(&[("t12.cal", "DMACRO P_B dev_t dev_n {\nLVS PROPERTY INITIALIZE dev_t(dev_n) [\n   property l, cpp\n   in_l = IN_VAL(l)\n   l = in_l\n]\nLVS REDUCE dev_t(dev_n) PARALLEL YES [ TOLERANCE p_la 0 ]\n}\nLAYER A_1 1\nX = INT [ A_1 ] < 0.1\nY = INT [ NO_SUCH ] < 0.1\n")]);
+        let (_, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert_eq!(probs.len(), 1, "{probs:?}");
+        assert!(probs[0].contains("NO_SUCH"), "{probs:?}");
     }
 
     /// Rule (from the decks): `DMACRO name params... { body }` defines a macro: its body statements are layer
