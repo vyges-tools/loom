@@ -674,20 +674,25 @@ pub fn undefined(stmts: &[Stmt], sy: &Symbols) -> Vec<String> {
             (Some(Tok::Word(_)), Some(Tok::Sym(e))) if e == "=" => &toks[2..],
             _ => toks,
         };
-        let mut prev: Option<&str> = None;
-        for t in body {
-            let Tok::Word(w) = t else {
-                prev = None;
-                continue;
-            };
-            // the report file a DENSITY ... PRINT or a NET AREA RATIO ... RDB writes is a file name
-            let file = prev.is_some_and(|p| p.eq_ignore_ascii_case("PRINT") || p.eq_ignore_ascii_case("RDB"));
-            prev = Some(w);
-            if file {
+        // after PRINT or RDB, the first word no symbol defines is the report file a DENSITY or NET AREA RATIO
+        // writes; after NET (not NET AREA), words no symbol defines are net names (`NET L LVS_POWER_NAME`)
+        let (mut file, mut nets) = (false, false);
+        for (k, t) in body.iter().enumerate() {
+            let Tok::Word(w) = t else { continue };
+            let defined = sy.layers.contains(w) || sy.variables.contains(w) || macros.contains(w.as_str()) || local.contains(w);
+            if w.eq_ignore_ascii_case("PRINT") || w.eq_ignore_ascii_case("RDB") {
+                file = true;
                 continue;
             }
-            let defined = sy.layers.contains(w) || sy.variables.contains(w) || macros.contains(w.as_str()) || local.contains(w);
-            if name_like(w) && !defined && !out.contains(w) {
+            if w.eq_ignore_ascii_case("NET") {
+                nets = !matches!(body.get(k + 1), Some(Tok::Word(a)) if a.eq_ignore_ascii_case("AREA"));
+                continue;
+            }
+            if !defined && file {
+                file = false;
+                continue;
+            }
+            if name_like(w) && !defined && !nets && !out.contains(w) {
                 out.push(w.clone());
             }
         }
@@ -1037,16 +1042,17 @@ Y = M1 AND M2_X
         assert!(probs[1].contains("t11.cal:11") && probs[1].contains("`M2_X`"), "{probs:?}");
     }
 
-    /// Rule (from the decks): keywords may hold digits (`ANGLE1`, `ANGLE2` of CONVEX EDGE), and the word after
-    /// PRINT (DENSITY) or RDB (NET AREA RATIO) is a report file name; neither is an undefined name.
+    /// Rule (from the decks): keywords may hold digits (`ANGLE1`, `ANGLE2` of CONVEX EDGE); the first word no
+    /// symbol defines after PRINT (DENSITY, NET AREA RATIO) or RDB is a report file name; words after NET are
+    /// net names (`NET L LVS_POWER_NAME`). None is an undefined name.
     #[test]
     fn keywords_with_digits_and_report_files_are_not_names() {
-        let top = deck(&[("t14.cal", "LAYER M1 1
-E = CONVEX EDGE M1 ANGLE1 == 90 ANGLE2 == 270
-             D { DENSITY M1 < 0.2 WINDOW 100 PRINT dens_M1_D_1.log }
-A { NET AREA RATIO M1 > 250
- RDB AR_1.rep M1 }
-")]);
+        let top = deck(&[(
+            "t14.cal",
+            "LAYER M1 1\nE = CONVEX EDGE M1 ANGLE1 == 90 ANGLE2 == 270\nD { DENSITY M1 < 0.2 WINDOW 100 PRINT dens_M1_D_1.log }\n\
+             A { NET AREA RATIO M1 > 250\n RDB AR_1.rep M1 }\nLAYER A1_18 2\nB { NET AREA RATIO M1 > 1\n NET AREA RATIO PRINT A1_18 M1_18.rpt }\n\
+             P = NET M1 LVS_POWER_NAME\nQ { M1 NOT NET VDD_A }\n",
+        )]);
         let (_, _, probs) = read_deck(&top, &env(&[])).unwrap();
         assert!(probs.is_empty(), "{probs:?}");
     }
