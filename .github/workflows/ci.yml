@@ -17,6 +17,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100.0
+      - name: Tcl (the rule-deck reader runs script decks through tclsh; its tests need it)
+        run: command -v tclsh || (sudo apt-get update && sudo apt-get install -y --no-install-recommends tcl)
       - name: Build
         run: cargo build --locked --features tcmalloc --verbose
       - name: Test

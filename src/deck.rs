@@ -8,6 +8,12 @@
 //!    is still open; `NAME {` opens a rule check whose body runs to the matching `}`; inside a body a line
 //!    starting `@` is the rule's description.
 //!
+//!
+//! A file whose first line is `#! tvf` is a script: a Tcl program whose run writes the rule text. Stage 1 runs
+//! it ([`run_script`]: the system's Tcl interpreter with the Vyges implementation of the script commands,
+//! `deck_tvf.tcl`) and reads what it wrote as it reads a file, each line keeping the script file and line that
+//! wrote it.
+//!
 //! Each stage is one function and the driver ([`read_deck`]) only calls them in order.
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
@@ -32,9 +38,12 @@ pub struct Unsettled {
     pub missing_includes: Vec<String>,
     /// Directives left open at the end of a file (an `#IFDEF` without its `#ENDIF`).
     pub unclosed: Vec<String>,
-    /// Files that are scripts (first line `#! tvf`): a Tcl program that writes rules, not rule text. Not read
-    /// here; listed so a caller knows the deck is incomplete without a script front end.
+    /// Files that are scripts (first line `#! tvf`): a Tcl program that writes rules. Each was read by running
+    /// it (see [`run_script`]) and reading the rule text it wrote.
     pub scripts: Vec<String>,
+    /// What running a script could not do as the deck asked (a command or tool package the reader does not
+    /// have, a script error), each with the deck file and line; read as deck problems.
+    pub script_problems: Vec<String>,
 }
 
 /// A statement of the active deck.
@@ -181,14 +190,21 @@ impl Pre<'_> {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
         if first.strip_prefix("#!").is_some_and(|r| r.trim().eq_ignore_ascii_case("tvf")) {
-            self.un.scripts.push(name);
-            return Ok(());
+            let (lines, problems) = run_script(path, self.env)?;
+            self.un.scripts.push(name.clone());
+            self.un.script_problems.extend(problems);
+            return self.lines(&name, lines.into_iter().map(|l| (l.file, l.no, l.text)), top);
         }
+        self.lines(&name, text.lines().enumerate().map(|(no, raw)| (name.clone(), no + 1, raw.to_string())), top)
+    }
+
+    /// The directive and include pass over one file's lines (a script's lines: the rule text it wrote).
+    fn lines(&mut self, name: &str, raw: impl Iterator<Item = (String, usize, String)>, top: bool) -> std::io::Result<()> {
         // (parent active, this branch taken)
         let mut stack: Vec<(bool, bool)> = Vec::new();
         let (mut act, mut depth, mut in_block) = (true, 0i64, false);
-        for (no, raw) in text.lines().enumerate() {
-            let line = strip_comments(raw, &mut in_block);
+        for (file, no, raw) in raw {
+            let line = strip_comments(&raw, &mut in_block);
             let s = line.trim();
             if s.is_empty() {
                 continue;
@@ -252,7 +268,7 @@ impl Pre<'_> {
                 continue;
             }
             depth = (depth + s.matches('{').count() as i64 - s.matches('}').count() as i64).max(0);
-            self.out.push(Line { file: name.clone(), no: no + 1, text: line.trim_end().to_string() });
+            self.out.push(Line { file, no, text: line.trim_end().to_string() });
         }
         if !stack.is_empty() {
             self.un.unclosed.push(format!("{name}: {} open", stack.len()));
@@ -260,6 +276,68 @@ impl Pre<'_> {
         let _ = top;
         Ok(())
     }
+}
+
+/// The Vyges implementation of the script commands (Tcl), run with the deck by the system's Tcl interpreter.
+const TVF_RUNTIME: &str = include_str!("deck_tvf.tcl");
+
+/// Stage 1 for a script file: run it with the system's Tcl interpreter (`VYGES_TCLSH`, else `tclsh` on PATH)
+/// and the Vyges script commands, and return the rule text it wrote, line by line with the script file and
+/// line that wrote it, and what the run could not do (each a problem with its place). The options map is the
+/// run's environment, as the tool's own run reads its options from the environment. No interpreter: an
+/// error that says so, never an empty deck.
+pub fn run_script(path: &Path, env: &HashMap<String, String>) -> std::io::Result<(Vec<Line>, Vec<String>)> {
+    let tclsh = std::env::var("VYGES_TCLSH").unwrap_or_else(|_| "tclsh".to_string());
+    run_script_with(&tclsh, path, env)
+}
+
+fn run_script_with(tclsh: &str, path: &Path, env: &HashMap<String, String>) -> std::io::Result<(Vec<Line>, Vec<String>)> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!("vyges-deck-tvf-{}-{}", std::process::id(), RUNS.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(&dir)?;
+    let (rt, out) = (dir.join("deck_tvf.tcl"), dir.join("out.txt"));
+    std::fs::write(&rt, TVF_RUNTIME)?;
+    let run = std::process::Command::new(tclsh)
+        .arg(&rt)
+        .arg(path)
+        .arg(&out)
+        .envs(env)
+        .stdin(std::process::Stdio::null())
+        .output();
+    let result = match run {
+        Err(e) => Err(std::io::Error::new(
+            e.kind(),
+            format!(
+                "{}: a script deck (first line `#! tvf`) is a Tcl program and reading it needs a Tcl interpreter; `{tclsh}` could not be run ({e}); install tclsh or set VYGES_TCLSH",
+                path.display()
+            ),
+        )),
+        Ok(o) if !o.status.success() => Err(std::io::Error::other(format!(
+            "{}: the script run failed ({}): {}",
+            path.display(),
+            o.status,
+            String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("")
+        ))),
+        Ok(_) => std::fs::read(&out).map(|b| {
+            let (mut lines, mut problems) = (Vec::new(), Vec::new());
+            for rec in String::from_utf8_lossy(&b).lines() {
+                let mut f = rec.splitn(4, '\t');
+                let (Some(kind), Some(file), Some(no), Some(text)) = (f.next(), f.next(), f.next(), f.next()) else {
+                    problems.push(format!("{}: script run record not read: {rec}", path.display()));
+                    continue;
+                };
+                let no: usize = no.parse().unwrap_or(0);
+                match kind {
+                    "T" => lines.push(Line { file: file.to_string(), no, text: text.to_string() }),
+                    _ => problems.push(format!("{file}:{no} {text}")),
+                }
+            }
+            (lines, problems)
+        }),
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    result
 }
 
 /// Cut one statement's text into tokens.
@@ -722,7 +800,8 @@ pub fn undefined(stmts: &[Stmt], sy: &Symbols) -> Vec<String> {
 /// The two stages in order.
 pub fn read_deck(top: &Path, env: &HashMap<String, String>) -> std::io::Result<(Vec<Stmt>, Unsettled, Vec<String>)> {
     let (lines, un) = preprocess(top, env)?;
-    let (stmts, mut problems) = statements(&lines);
+    let (stmts, problems) = statements(&lines);
+    let mut problems = [un.script_problems.clone(), problems].concat();
     problems.extend(undefined(&stmts, &symbols(&stmts)));
     Ok((stmts, un, problems))
 }
@@ -912,15 +991,65 @@ mod tests {
         assert_eq!(strip_comments("X /* é */ Y", &mut b), "X  Y");
     }
 
-    /// Rule: a file whose first non-empty line is `#! tvf` is a script (Tcl that writes rules); it is not read
-    /// as rule text and is reported; the including deck carries on after it.
+    /// Rule (from the decks; the tool runs a script deck and compiles the rule text it writes): a file whose
+    /// first non-empty line is `#! tvf` is a Tcl program; its run writes the deck. RULECHECK writes `name {`,
+    /// its body's statements and `}`; SETLAYER writes `name = expr`; OUTLAYER writes its words (a quoted word is
+    /// rule text, not a string); `@` a description; VERBATIM its text as is, and directives in it act as in
+    /// any file; the commands answer in lower case too; loops and conditions are Tcl's; the options map is the
+    /// run's environment. Each rule keeps the script file and the line of the Tcl that wrote it.
     #[test]
-    fn script_files_are_reported_not_read() {
-        let top = deck(&[("t5.cal", "INCLUDE $D/s.cal\nR1 {\n}\n"), ("s.cal", "\n#!  TVF\nRULECHECK X {\nR2 {\n}\n")]);
+    fn script_decks_are_run_and_read() {
+        let top = deck(&[
+            ("t5.cal", "INCLUDE $D/s.cal\nR1 {\n INT M1 < 1\n}\n"),
+            (
+                "s.cal",
+                "\n#!  TVF\nnamespace import tvf::*\nVERBATIM {\n#DEFINE FAST\nLAYER M1 10\n}\n\
+                 foreach i {1 2} {\n  RULECHECK R.$i {\n    @ spacing $i\n    SETLAYER X = M1 AND M1\n    OUTLAYER \"EXT X < 0.$i\"\n  }\n}\n\
+                 if {$env(STACK) ne \"a\"} { RULECHECK R.no { OUTLAYER M1 } }\n\
+                 rulecheck R.lc { setlayer Y = M1 NOT M1\n  OUTLAYER Y }\n\
+                 VERBATIM {\n#IFDEF FAST\nR.v { INT M1 < 0.1 }\n#ENDIF\n}\nputs \"a transcript line, not rule text\"\n",
+            ),
+        ]);
         let d = top.parent().unwrap().to_str().unwrap().to_string();
-        let (st, un, probs) = read_deck(&top, &env(&[("D", &d)])).unwrap();
+        let (st, un, probs) = read_deck(&top, &env(&[("D", &d), ("STACK", "a")])).unwrap();
+        assert!(probs.is_empty(), "{probs:?}");
         assert_eq!(un.scripts, ["s.cal"]);
-        assert!(probs.is_empty() && st.len() == 1, "only R1: {st:?}");
+        let names: Vec<(&str, &str, usize)> = st
+            .iter()
+            .filter_map(|s| if let Stmt::Rule { name, at, .. } = s { Some((name.as_str(), at.0.as_str(), at.1)) } else { None })
+            .collect();
+        assert_eq!(names, [("R.1", "s.cal", 9), ("R.2", "s.cal", 9), ("R.lc", "s.cal", 16), ("R.v", "s.cal", 20), ("R1", "t5.cal", 2)]);
+        let Stmt::Rule { desc, body, .. } = &st[1] else { panic!("{:?}", st[1]) };
+        assert_eq!(desc, &["spacing 1"]);
+        assert_eq!(body[1], tokens("EXT X < 0.1"), "a quoted OUTLAYER word is rule text");
+        assert!(matches!(&st[0], Stmt::Plain { toks, at } if toks[0] == Tok::Word("LAYER".into()) && at.1 == 6), "{:?}", st[0]);
+        let (st, _, _) = read_deck(&top, &env(&[("D", &d), ("STACK", "b")])).unwrap();
+        assert!(st.iter().any(|s| matches!(s, Stmt::Rule { name, .. } if name == "R.no")), "the option reaches the script");
+    }
+
+    /// Rule: what a script run cannot do is a problem with its place, never a silent gap: a command the
+    /// reader does not have, a tool package, and a script error (the text written before it is still read).
+    #[test]
+    fn script_problems_have_places() {
+        let top = deck(&[(
+            "t12.cal",
+            "#! tvf\nnamespace import tvf::*\nRULECHECK A { OUTLAYER \"INT M1 < 1\" }\nVENDOR_THING x\npackage require ToolPkg\nVERBATIM {LAYER M1 1}\nerror boom\nRULECHECK B { OUTLAYER M1 }\n",
+        )]);
+        let (st, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert_eq!(probs.len(), 3, "{probs:?}");
+        assert!(probs[0].starts_with("t12.cal:4 ") && probs[0].contains("`VENDOR_THING`"), "{probs:?}");
+        assert!(probs[1].starts_with("t12.cal:5 ") && probs[1].contains("`ToolPkg`"), "{probs:?}");
+        assert!(probs[2].starts_with("t12.cal:7 ") && probs[2].contains("boom"), "{probs:?}");
+        assert_eq!(st.len(), 2, "A and the LAYER statement, nothing after the error: {st:?}");
+    }
+
+    /// Rule: without a Tcl interpreter a script deck is refused with an error that says so; it is never
+    /// read as an empty deck.
+    #[test]
+    fn script_without_an_interpreter_is_refused() {
+        let top = deck(&[("t13.cal", "#! tvf\nRULECHECK A { OUTLAYER M1 }\n")]);
+        let e = run_script_with("/nonexistent/vyges-no-tclsh", &top, &env(&[])).unwrap_err();
+        assert!(e.to_string().contains("needs a Tcl interpreter"), "{e}");
     }
 
     /// Rule (from usage; no spec is public): a word is an operand when the deck declares it as a layer, derives
