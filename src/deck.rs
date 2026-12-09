@@ -601,8 +601,14 @@ pub fn statements(lines: &[Line]) -> (Vec<Stmt>, Vec<String>) {
             let (desc, body, closed) = match rest.strip_suffix('}') {
                 Some(st) => (Vec::new(), if st.trim().is_empty() { Vec::new() } else { vec![tokens(st)] }, true),
                 None => {
+                    // a statement opened on the opener line (`{[` starting a property block) goes on in the lines
+                    // after it: joined to the next line, read as one statement
+                    let joined = !rest.trim().is_empty() && depth(&rest) != (0, 0) && i < lines.len();
+                    if joined {
+                        lines[i].text = format!("{} {}", rest.trim(), lines[i].text.trim());
+                    }
                     let (d, mut b, c) = block_body(lines, &mut i);
-                    if !rest.is_empty() {
+                    if !rest.is_empty() && !joined {
                         b.insert(0, tokens(&rest));
                     }
                     (d, b, c)
@@ -1262,6 +1268,16 @@ mod tests {
         assert_eq!(st.len(), 1, "{st:?}");
         let Stmt::Plain { toks, .. } = &st[0] else { panic!("{:?}", st[0]) };
         assert_eq!(toks, &tokens("LAYER L_3 1"));
+    }
+
+    /// Rule (from the decks): a macro whose property block opens on the opener line (`DMACRO M p {[`) reads the
+    /// block as one statement through to `]}`. Invented names.
+    #[test]
+    fn property_block_opening_on_the_macro_line() {
+        let top = deck(&[("t22.cal", "LAYER A_1 1\nDMACRO M_P dev_a {[\n  PROPERTY w\n  w = PERIM_X(dev_a, dev_a) / 2\n]}\nX_1 = A_1 OR A_1\n")]);
+        let (st, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert!(probs.is_empty(), "{probs:?}");
+        assert_eq!(st.len(), 3, "{st:?}");
     }
 
     /// Rule (from the decks): a rule check may close mid-line with a deck statement after its brace
