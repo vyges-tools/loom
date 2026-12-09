@@ -115,6 +115,26 @@ namespace eval ::tvf {
     # echo_svrf on|off: whether the tool echoes the rule text it compiles to its transcript; no rule text.
     proc echo_svrf {args} {}
 
+    # Global variables: values a run keeps between the scripts it reads (set by an earlier script of the same
+    # run, or by the tool's own setup). The reader runs one deck, so none exists until the deck sets one.
+    variable globals [dict create]
+    proc set_global_variable {name value} {
+        variable globals
+        dict set globals $name $value
+        return $value
+    }
+    proc exists_global_variable {name} {
+        variable globals
+        return [dict exists $globals $name]
+    }
+    proc get_global_variable {name} {
+        variable globals
+        if {![dict exists $globals $name]} {
+            error "global variable `$name` was never set in this run"
+        }
+        return [dict get $globals $name]
+    }
+
     # Rule-text statements called as commands (the decks call these at the top level and inside RULECHECK
     # bodies): the keyword and its words, written as one statement.
     foreach kw {LAYER CONNECT GROUP LABEL LVS TEXT VIRTUAL COPY DFM PORT MASK LAYOUT} {

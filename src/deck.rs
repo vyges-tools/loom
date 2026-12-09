@@ -1144,6 +1144,19 @@ mod tests {
         assert!(probs.iter().all(|p| p.contains("starts with")), "{probs:?}");
     }
 
+    /// Rule: script global variables (set / exists / get) hold values for the run; the reader runs one deck, so
+    /// a variable exists only once the deck sets it, and a deck testing one first takes its other branch.
+    /// Invented names.
+    #[test]
+    fn script_global_variables() {
+        let top = deck(&[("t14.cal", "#! tvf\nnamespace import tvf::*\nset A_W 1\nif { [ tvf::exists_global_variable G_ONE ] } { set A_W [ tvf::get_global_variable G_ONE ] }\ntvf::set_global_variable G_TWO 3\nif { [ tvf::exists_global_variable G_TWO ] } { VERBATIM \"LAYER L_[tvf::get_global_variable G_TWO] $A_W\" }\n")]);
+        let (st, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert!(probs.is_empty(), "{probs:?}");
+        assert_eq!(st.len(), 1, "{st:?}");
+        let Stmt::Plain { toks, .. } = &st[0] else { panic!("{:?}", st[0]) };
+        assert_eq!(toks, &tokens("LAYER L_3 1"));
+    }
+
     /// Rule: an encrypted block (`#DECRYPT` ... `#ENDCRYPT`) is readable only by the vendor tool: its lines
     /// are skipped and the block counted, not read as statements with unbalanced brackets. Invented payload.
     #[test]
