@@ -653,9 +653,10 @@ pub fn signature(items: &[Item]) -> String {
     v.join(" ")
 }
 
-/// A word that cannot be an operation keyword: it holds a digit or an underscore (keywords are letters only).
+/// A word that cannot be an operation keyword: it holds an underscore. (Keywords may hold digits, as
+/// `CONVEX EDGE L ANGLE1 == 90 ANGLE2 == 90` shows, but none seen in the decks holds an underscore.)
 fn name_like(w: &str) -> bool {
-    w.chars().any(|c| c.is_ascii_digit() || c == '_')
+    w.contains('_')
 }
 
 /// Stage 3c: names an expression uses that nothing defines. Expressions are the right side of an assignment
@@ -673,8 +674,18 @@ pub fn undefined(stmts: &[Stmt], sy: &Symbols) -> Vec<String> {
             (Some(Tok::Word(_)), Some(Tok::Sym(e))) if e == "=" => &toks[2..],
             _ => toks,
         };
+        let mut prev: Option<&str> = None;
         for t in body {
-            let Tok::Word(w) = t else { continue };
+            let Tok::Word(w) = t else {
+                prev = None;
+                continue;
+            };
+            // the report file a DENSITY ... PRINT or a NET AREA RATIO ... RDB writes is a file name
+            let file = prev.is_some_and(|p| p.eq_ignore_ascii_case("PRINT") || p.eq_ignore_ascii_case("RDB"));
+            prev = Some(w);
+            if file {
+                continue;
+            }
             let defined = sy.layers.contains(w) || sy.variables.contains(w) || macros.contains(w.as_str()) || local.contains(w);
             if name_like(w) && !defined && !out.contains(w) {
                 out.push(w.clone());
@@ -1003,7 +1014,7 @@ Z = A OR B
         assert_eq!(toks.last(), Some(&Tok::Sym("]".into())));
     }
 
-    /// Rule: a word in an expression that holds a digit or an underscore cannot be an operation keyword, so it
+    /// Rule: a word in an expression that holds an underscore cannot be an operation keyword, so it
     /// names an operand; when no LAYER, derived layer, VARIABLE or macro parameter defines it, the reader reports
     /// it (an undefined layer would otherwise read as part of a keyword phrase and the rule go wrong silently).
     #[test]
@@ -1024,6 +1035,20 @@ Y = M1 AND M2_X
         assert_eq!(probs.len(), 2, "{probs:?}");
         assert!(probs[0].contains("t11.cal:4 rule R") && probs[0].contains("`AA_LS`"), "{probs:?}");
         assert!(probs[1].contains("t11.cal:11") && probs[1].contains("`M2_X`"), "{probs:?}");
+    }
+
+    /// Rule (from the decks): keywords may hold digits (`ANGLE1`, `ANGLE2` of CONVEX EDGE), and the word after
+    /// PRINT (DENSITY) or RDB (NET AREA RATIO) is a report file name; neither is an undefined name.
+    #[test]
+    fn keywords_with_digits_and_report_files_are_not_names() {
+        let top = deck(&[("t14.cal", "LAYER M1 1
+E = CONVEX EDGE M1 ANGLE1 == 90 ANGLE2 == 270
+             D { DENSITY M1 < 0.2 WINDOW 100 PRINT dens_M1_D_1.log }
+A { NET AREA RATIO M1 > 250
+ RDB AR_1.rep M1 }
+")]);
+        let (_, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert!(probs.is_empty(), "{probs:?}");
     }
 
     /// Rule: a closing brace on the last body line ends the rule; a name starting with a digit is a word.
