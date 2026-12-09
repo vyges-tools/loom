@@ -347,10 +347,15 @@ enum Rest {
     Body(String),
 }
 
+/// A rule-check name: one word of letters, digits and `_.:-`.
+fn rule_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "_.:-".contains(c))
+}
+
 fn rule_open(s: &str) -> Option<(String, Rest)> {
     let (name, rest) = s.split_once('{')?;
     let name = name.trim();
-    if name.is_empty() || name.contains(char::is_whitespace) || !name.chars().all(|c| c.is_ascii_alphanumeric() || "_.:-".contains(c)) {
+    if !rule_name(name) {
         return None;
     }
     let rest = rest.trim();
@@ -380,7 +385,13 @@ pub fn statements(lines: &[Line]) -> (Vec<Stmt>, Vec<String>) {
     };
     while i < lines.len() {
         let s = lines[i].text.trim();
-        if let Some((name, rest)) = rule_open(s) {
+        // `NAME {` on one line, or `NAME` alone with the brace opening the next line
+        let next_brace = lines.get(i + 1).map(|l| l.text.trim()).filter(|n| rule_name(s) && n.starts_with('{'));
+        let opener = match next_brace {
+            Some(n) => rule_open(&format!("{s} {n}")).map(|o| (o, 2)),
+            None => rule_open(s).map(|o| (o, 1)),
+        };
+        if let Some(((name, rest), used)) = opener {
             let at = (lines[i].file.clone(), lines[i].no);
             let mut desc: Vec<String> = Vec::new();
             let mut body = Vec::new();
@@ -400,7 +411,7 @@ pub fn statements(lines: &[Line]) -> (Vec<Stmt>, Vec<String>) {
                     }
                 }
             }
-            i += 1;
+            i += used;
             if closed {
                 out.push(Stmt::Rule { name, desc, body, at });
                 continue;
@@ -778,6 +789,21 @@ mod tests {
         assert_eq!(sig(&body[1]), "EXT L L < n ABUT < n SINGULAR REGION", "X is a rule-local layer");
         assert!(sy.layers.contains("X") && sy.variables.contains("S"));
         assert_eq!(sig(&crate::deck::tokens("external X M1 < S projecting > 0")), "EXT L L < n PROJ > n", "long spellings read as short");
+    }
+
+    /// Rule (from the decks: the LVS ERC checks of a public kit are written this way): a rule check's opening
+    /// brace may stand on the line after its name; `NAME` alone followed by a line starting `{` opens the rule
+    /// just as `NAME {` does, with the rest of the brace line read as on an opener line.
+    #[test]
+    fn rule_opener_brace_on_the_next_line() {
+        let top = deck(&[("t7.cal", "X = A AND B\nerc_a\n{\n @ first\n X NOT C\n}\nerc_b\n{ @ second\n (A NOT B) NOT C\n}\n")]);
+        let (st, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert!(probs.is_empty(), "{probs:?}");
+        assert_eq!(st.len(), 3, "{st:?}");
+        let Stmt::Rule { name, desc, body, at } = &st[1] else { panic!("{:?}", st[1]) };
+        assert_eq!((name.as_str(), desc.len(), body.len(), at.1), ("erc_a", 1, 1, 2));
+        let Stmt::Rule { name, desc, body, .. } = &st[2] else { panic!("{:?}", st[2]) };
+        assert_eq!((name.as_str(), desc[0].as_str(), body.len()), ("erc_b", "second", 1));
     }
 
     /// Rule: a closing brace on the last body line ends the rule; a name starting with a digit is a word.
