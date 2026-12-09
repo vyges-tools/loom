@@ -468,7 +468,14 @@ fn gather(lines: &[Line], i: &mut usize) -> (String, (String, usize)) {
         let Some(next) = lines.get(*i + 1).map(|l| l.text.trim()) else { break };
         // a line starting `[` is the property block of the statement before it (DEVICE, DFM PROPERTY,
         // NET AREA RATIO): no statement starts with a bracket
-        if !(b > 0 || (p > 0 && !next.starts_with('}')) || next.starts_with('[')) {
+        // RECTANGLE ENCLOSURE writes its GOOD / BAD conditions on the lines after the operation (the deck
+        // language's own layout for it); GOOD and BAD begin no statement, so such a line continues it
+        let first = next.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
+        let cond = (first == "GOOD" || first == "BAD") && {
+            let u = s.to_ascii_uppercase();
+            u.contains("RECTANGLE ENC")
+        };
+        if !(b > 0 || (p > 0 && !next.starts_with('}')) || next.starts_with('[') || cond) {
             break;
         }
         *i += 1;
@@ -1132,6 +1139,18 @@ mod tests {
         assert_eq!(body[1][3], Tok::Num(0.05));
         let Stmt::Plain { toks, .. } = &st[2] else { panic!() };
         assert_eq!(toks[2], Tok::Str("m1//x".into()), "a string keeps its //");
+    }
+
+    /// Rule: a RECTANGLE ENCLOSURE statement takes the GOOD / BAD lines after it (each begins with a keyword
+    /// no statement starts with); a GOOD line after any other statement is not joined.
+    #[test]
+    fn rectangle_enclosure_good_lines_join() {
+        let top = deck(&[("re.cal", "R1 {\n  X = RECTANGLE ENC A B ABUT<90 OUTSIDE ALSO\n  GOOD 0.01 OPPOSITE 0.04 OPPOSITE\n  good 0.02 0.02 0.02 0.02\n  Y = X OR A\n}\nZ = A OR B\nGOOD 1\n")]);
+        let (st, _, _) = read_deck(&top, &env(&[])).unwrap();
+        let Stmt::Rule { body, .. } = &st[0] else { panic!() };
+        assert_eq!(body.len(), 2, "{body:?}");
+        assert_eq!(body[0].len(), 21, "{:?}", body[0]);
+        assert!(st.len() == 3, "{st:?}");
     }
 
     /// Rule: comment stripping walks characters, so non-ASCII text in a comment or string is kept or dropped
