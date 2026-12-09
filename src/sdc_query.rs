@@ -127,8 +127,8 @@ fn known_property(o: &Objs, prop: &str) -> bool {
     ];
     const PIN: &[&str] = &[
         "name", "lib_pin_name", "full_name", "direction", "pin_direction", "is_hierarchical", "is_port", "is_clock",
-        "is_register_clock", "clocks", "clock_domains", "activity", "arrival_max_rise", "arrival_max_fall",
-        "arrival_min_rise", "arrival_min_fall", "src",
+        "is_register_clock", "clocks", "clock_domains", "activity", "arrival_max", "arrival_min", "arrival_max_rise",
+        "arrival_max_fall", "arrival_min_rise", "arrival_min_fall", "src",
     ];
     const TIMING: &[&str] = &["max", "max_fall", "max_rise", "min", "min_fall", "min_rise"];
     let timed = |p: &str| ["slack_", "slew_"].iter().any(|k| p.strip_prefix(k).is_some_and(|t| TIMING.contains(&t)));
@@ -1068,6 +1068,19 @@ endmodule
         assert!(q("get_cells -filter liberty_cell *").unwrap_err().contains("not evaluated"));
         assert_eq!(q("get_cells -filter is_buffer *").unwrap(), Vec::<String>::new(), "evaluated now: no buffer here");
         assert!(q("get_ports -regexp {y\\b}").is_err());
+    }
+
+    /// Rule (`Properties::getProperty` on a pin, OpenSTA since 8347f4d, in the b6cfa691 pin): a
+    /// pin's `arrival_max` / `arrival_min` (both transitions) are properties, beside the
+    /// per-transition four; before, the reference did not know them and a filter on them failed
+    /// the query. Known, not evaluated here.
+    #[test]
+    fn a_pins_arrival_max_and_min_are_known() {
+        for s in ["get_pins -filter {arrival_max == 1} */*", "get_pins -filter {arrival_min == 1} */*"] {
+            let e = q(s).unwrap_err();
+            assert!(e.contains("not evaluated") && !e.contains(UNKNOWN_PROPERTY), "{s}: {e}");
+        }
+        assert!(q("get_ports -filter {arrival_max == 1} *").unwrap_err().contains(UNKNOWN_PROPERTY), "a pin property only");
     }
 
     /// Rule (`Properties::getProperty` per object type, OpenSTA at the 4155ac3 pin): a property

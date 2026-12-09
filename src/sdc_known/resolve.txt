@@ -246,6 +246,7 @@ TimingArc_from
 TimingArc_from_edge
 TimingArc_from_edge_name
 TimingArc_role
+TimingArc_sdf_cond
 TimingArc_time_current
 TimingArc_time_voltage
 TimingArc_to
@@ -571,6 +572,7 @@ fconfigure
 fcopy
 fflush
 file
+file_tilde_expand
 fileevent
 filler_placement
 filter_analysis_corners
@@ -791,6 +793,7 @@ library_property
 lindex
 link_design
 link_design_cmd
+link_hier_module
 linsert
 list
 llength
@@ -847,8 +850,6 @@ max_dynamic_power
 max_fanout_check_limit
 max_fanout_check_slack
 max_fanout_check_slack_limit
-max_fanout_min_slack
-max_fanout_min_slack_limit
 max_fanout_violation_count
 max_leakage_power
 max_slew_check_limit
@@ -1161,7 +1162,8 @@ report_path_ends
 report_physical_clusters
 report_pin_
 report_pin_constant
-report_place_config
+report_placement_density
+report_placer_config
 report_power
 report_power_design
 report_power_design_json
@@ -1203,7 +1205,7 @@ reset_dont_use
 reset_global_sizing_config
 reset_opt_config
 reset_path_cmd
-reset_place_config
+reset_placer_config
 resistance_sta_ui
 resistance_ui_sta
 restore_display_controls
@@ -1238,14 +1240,11 @@ select
 set
 set_analysis_corner_property_cmd
 set_analysis_type_cmd
+set_annotated_check
+set_annotated_delay
 set_annotated_slew
-set_arc_delay
 set_assigned_check
-set_assigned_check1
-set_assigned_check2
 set_assigned_delay
-set_assigned_delay1
-set_assigned_delay2
 set_assigned_transition
 set_bidirect_inst_paths_enabled
 set_capacitance_limit
@@ -1433,8 +1432,8 @@ set_pin_capacitance_limit
 set_pin_length
 set_pin_length_extension
 set_pin_thick_multiplier
-set_place_config
 set_placement_padding
+set_placer_config
 set_pocv_mode
 set_pocv_quantile
 set_port_capacitance_limit
@@ -1446,6 +1445,8 @@ set_port_fanout_limit
 set_port_fanout_number
 set_port_fanout_number_corner_scope_base
 set_power_activity
+set_power_activity_mode
+set_power_activity_mode_cmd
 set_power_global_activity
 set_power_input_activity
 set_power_input_port_activity
@@ -1520,6 +1521,8 @@ show_copying
 show_splash
 show_var_help
 show_warranty
+simulate_power_activity
+simulate_power_activity_cmd
 simulated_annealing_debug
 slow_drivers
 socket
@@ -1603,6 +1606,12 @@ unit_suffix
 unknown
 unload
 unset
+unset_annotated_check
+unset_annotated_delay
+unset_annotated_slew
+unset_assigned_check
+unset_assigned_delay
+unset_assigned_slew
 unset_case_analysis
 unset_case_analysis_cmd
 unset_case_analysis_corner_scope_base

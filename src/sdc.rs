@@ -1980,7 +1980,7 @@ pub(crate) fn generate(master: &SdcClock, g: &GeneratedClock) -> Option<(f64, Ve
 }
 
 /// The commands the reference knows where `read_sdc` evaluates a file, observed on the pinned
-/// reference (`info commands`; regenerated at the f11b4276 pin on 2026-11-21): `resolve.txt` is what a command word resolves against
+/// reference (`info commands`; regenerated at the b6cfa691 pin on 2026-12-09): `resolve.txt` is what a command word resolves against
 /// (the file runs in namespace `sta`: its commands, then global), `global.txt` the global
 /// namespace alone, which is all the reference's abbreviation fallback searches. Regenerate on a
 /// repin.
@@ -5677,6 +5677,21 @@ mod known_command_tests {
         assert!(!is_command("define_corners") && !is_command("read_power_activities"));
         assert_eq!(resolve_command("set_max_trans").as_deref(), Ok("set_max_transition"));
     }
+
+    /// Observed (`info commands` at the b6cfa691 pin, OpenSTA 97072f9b): the annotation undo
+    /// commands (`unset_assigned_delay`, `_check`, `unset_assigned_slew`) and the power activity
+    /// mode commands are new; the placer config commands are renamed `*_placer_config`; in the
+    /// `sta` namespace `max_fanout_min_slack`, `set_arc_delay` and the numbered
+    /// `set_assigned_*1/2` helpers are gone.
+    #[test]
+    fn the_b6cfa691_pins_commands_are_the_ones_known() {
+        for c in ["unset_assigned_delay", "unset_assigned_check", "unset_assigned_slew", "simulate_power_activity", "set_power_activity_mode", "set_placer_config"] {
+            assert!(is_command(c), "{c}");
+        }
+        for c in ["set_place_config", "max_fanout_min_slack", "max_fanout_min_slack_limit", "set_arc_delay", "set_assigned_delay1"] {
+            assert!(!is_command(c), "{c}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5839,6 +5854,7 @@ mod exception_check_tests {
             "set_assigned_transition -scene ss 0.1 [get_ports din]",
             "set_assigned_delay -cell -scene ss -from u1/A -to u1/Z 0.1",
             "set_assigned_check -setup -scene ss -from r/CK -to r/D 0.1",
+            "unset_assigned_slew -scene ss [get_ports din]",
         ] {
             let s = Sdc::parse(line).unwrap();
             assert_eq!(s.rejected.len(), 1, "{line}: {:?}", s.rejected);
@@ -5848,6 +5864,7 @@ mod exception_check_tests {
             "set_assigned_transition -max -rise 0.1 [get_ports din]",
             "set_assigned_delay -cell -from u1/A -to u1/Z 0.1",
             "set_assigned_check -setup -clock rise -from r/CK -to r/D 0.1",
+            "unset_assigned_delay -net -from u1/Z -to u2/A",
         ] {
             let s = Sdc::parse(line).unwrap();
             assert!(s.rejected.iter().all(|r| !r.contains("is not an option of")), "{line}: {:?}", s.rejected);
