@@ -435,7 +435,9 @@ fn gather(lines: &[Line], i: &mut usize) -> (String, (String, usize)) {
     loop {
         let (p, b) = depth(&s);
         let Some(next) = lines.get(*i + 1).map(|l| l.text.trim()) else { break };
-        if !(b > 0 || (p > 0 && !next.starts_with('}'))) {
+        // a line starting `[` is the property block of the statement before it (DEVICE, DFM PROPERTY,
+        // NET AREA RATIO): no statement starts with a bracket
+        if !(b > 0 || (p > 0 && !next.starts_with('}')) || next.starts_with('[')) {
             break;
         }
         *i += 1;
@@ -581,15 +583,7 @@ pub fn statements(lines: &[Line]) -> (Vec<Stmt>, Vec<String>) {
             out.push(Stmt::Rule { name, desc, body, at });
             continue;
         }
-        let (mut st, at) = gather(lines, &mut i);
-        // a DEVICE statement's property block may start on the next line: `DEVICE ...` then `[ PROPERTY ... ]`
-        if st.split_whitespace().next().is_some_and(|h| h.eq_ignore_ascii_case("DEVICE"))
-            && lines.get(i).is_some_and(|l| l.text.trim().starts_with('['))
-        {
-            let (more, _) = gather(lines, &mut i);
-            st.push(' ');
-            st.push_str(&more);
-        }
+        let (st, at) = gather(lines, &mut i);
         let (p, b) = depth(&st);
         if p != 0 {
             problems.push(format!("{}:{} unbalanced parentheses", at.0, at.1));
@@ -1095,15 +1089,11 @@ mod tests {
     }
 
     /// Rule: a statement cannot start with a bracket or a brace; one that does is text the reader did not
-    /// take in (a body whose opener it missed) and is reported, never dropped silently.
+    /// take in (a body whose opener it missed) and is reported, never dropped silently. (A bracket line after
+    /// a statement is that statement's property block; only one with no statement before it stands alone.)
     #[test]
     fn statements_starting_with_a_bracket_or_brace_are_problems() {
-        let top = deck(&[("t8.cal", "X = A
-}
-[ PROPERTY W
-]
-{ Y = B }
-")]);
+        let top = deck(&[("t8.cal", "[ PROPERTY W\n]\nX = A\n}\n{ Y = B }\n")]);
         let (_, _, probs) = read_deck(&top, &env(&[])).unwrap();
         assert_eq!(probs.len(), 3, "`}}`, `[ ... ]` (joined while open) and `{{` each reported: {probs:?}");
         assert!(probs.iter().all(|p| p.contains("starts with")), "{probs:?}");
@@ -1113,18 +1103,7 @@ mod tests {
     /// operations or a device property block, read as statements of the macro, not of the deck.
     #[test]
     fn dmacro_is_read_as_a_macro() {
-        let top = deck(&[("t9.cal", "DMACRO M_ENC LAY_A LAY_B D {
- X = LAY_A INSIDE EDGE LAY_B
- ENC LAY_A X < D
-}
-             DMACRO P_W seed sd {
-  [PROPERTY W,L
-  W = PERIM_CO(seed,sd)/2
-  L = AREA(seed)/W
-  ]
-}
-R { CMACRO M_ENC A B 0.1 }
-")]);
+        let top = deck(&[("t9.cal", "DMACRO M_ENC LAY_A LAY_B D {\n X = LAY_A INSIDE EDGE LAY_B\n ENC LAY_A X < D\n}\n             DMACRO P_W seed sd {\n  [PROPERTY W,L\n  W = PERIM_CO(seed,sd)/2\n  L = AREA(seed)/W\n  ]\n}\nR { CMACRO M_ENC A B 0.1 }\n")]);
         let (st, _, probs) = read_deck(&top, &env(&[])).unwrap();
         assert!(probs.is_empty(), "{probs:?}");
         assert_eq!(st.len(), 3, "{st:?}");
@@ -1143,17 +1122,7 @@ R { CMACRO M_ENC A B 0.1 }
     /// DEVICE statement.
     #[test]
     fn device_property_block_on_following_lines() {
-        let top = deck(&[("t10.cal", "DEVICE D(d1) dio A(POS) B(NEG)
-   [PROPERTY A, P
-   A = area(B)
-   IF (A == 0) {
- P = 0
- }ELSE{
- P = perimeter(B)
- }
-   ]
-Z = A OR B
-")]);
+        let top = deck(&[("t10.cal", "DEVICE D(d1) dio A(POS) B(NEG)\n   [PROPERTY A, P\n   A = area(B)\n   IF (A == 0) {\n P = 0\n }ELSE{\n P = perimeter(B)\n }\n   ]\nZ = A OR B\n")]);
         let (st, _, probs) = read_deck(&top, &env(&[])).unwrap();
         assert!(probs.is_empty(), "{probs:?}");
         assert_eq!(st.len(), 2, "{st:?}");
@@ -1166,18 +1135,7 @@ Z = A OR B
     /// it (an undefined layer would otherwise read as part of a keyword phrase and the rule go wrong silently).
     #[test]
     fn undefined_operand_names_are_problems() {
-        let top = deck(&[("t11.cal", "LAYER PO_LS 10
-LAYER M1 11
-VARIABLE S_1 0.1
-R {
- X = AA_LS OR PO_LS
- EXT X < S_1 ABUT<90
-}
-             DMACRO E LAY_A D {
- ENC LAY_A M1 < D
-}
-Y = M1 AND M2_X
-")]);
+        let top = deck(&[("t11.cal", "LAYER PO_LS 10\nLAYER M1 11\nVARIABLE S_1 0.1\nR {\n X = AA_LS OR PO_LS\n EXT X < S_1 ABUT<90\n}\n             DMACRO E LAY_A D {\n ENC LAY_A M1 < D\n}\nY = M1 AND M2_X\n")]);
         let (_, _, probs) = read_deck(&top, &env(&[])).unwrap();
         assert_eq!(probs.len(), 2, "{probs:?}");
         assert!(probs[0].contains("t11.cal:4 rule R") && probs[0].contains("`AA_LS`"), "{probs:?}");
@@ -1197,6 +1155,32 @@ Y = M1 AND M2_X
         )]);
         let (_, _, probs) = read_deck(&top, &env(&[])).unwrap();
         assert!(probs.is_empty(), "{probs:?}");
+    }
+
+    /// Rule (from the decks and the tool's expansion of one): a property block `[ ... ]` starting on the line
+    /// after its statement belongs to it, in a rule body (`NET AREA RATIO ... > n` then `[ AREA(a) / AREA(b) ]`)
+    /// as at the top level (`X = DFM PROPERTY a` then `[ P = AREA(a) ]`).
+    #[test]
+    fn property_block_on_the_next_line_joins_its_statement() {
+        let top = deck(&[(
+            "t16.cal",
+            "LAYER PO 1
+LAYER GATE 2
+AR_1 {
+ NET AREA RATIO PO GATE > 250
+ [ AREA(PO) / AREA(GATE) ]
+ RDB AR_1.rep PO GATE
+}
+             X = DFM PROPERTY PO
+  [ P = AREA(PO) ]
+",
+        )]);
+        let (st, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert!(probs.is_empty(), "{probs:?}");
+        let Stmt::Rule { body, .. } = &st[2] else { panic!("{st:?}") };
+        assert_eq!(body.len(), 2, "{body:?}");
+        assert_eq!(body[0].last(), Some(&Tok::Sym("]".into())));
+        assert_eq!(st.len(), 4, "{st:?}");
     }
 
     /// Rule: a closing brace on the last body line ends the rule; a name starting with a digit is a word.
