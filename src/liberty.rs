@@ -155,9 +155,11 @@ impl Arc {
 /// - a TRANSITION's sigma is found the same way, but only the reported slew carries it: the next
 ///   stage's tables are looked up at the slew's mean;
 /// - `mean_shift` and `skewness` are used only by its skew-normal mode, not by `normal`;
-/// - a CONSTRAINT's tables are looked up under a misspelled group name in the reference
-///   (`ocv_sigma_rise_constraiint`), so a library's correctly named constraint sigma never
-///   reaches its checks. This reader keeps them under the Liberty names.
+/// - a CONSTRAINT's tables (`ocv_*_{rise,fall}_constraint`) are read for a check arc and its
+///   margin carries their standard deviation the same way as a delay (`std_dev`, else the sigma
+///   of the analysis), from the b6cfa691 pin (OpenSTA 9646e5c). Until then the reference looked
+///   them up under a misspelled group name, so no check had a sigma at the older pins. This
+///   reader keeps them under the Liberty names.
 #[derive(Debug, Clone, Default)]
 pub struct Lvf {
     pub sigma_early: Table,
@@ -207,8 +209,9 @@ pub struct Constraint {
     /// The pin the check is made against (`related_pin`), as written: a cell with two clock
     /// pins (a dual-port SRAM) checks each data pin against its own.
     pub related_pin: String,
-    /// LVF for the check, `[rise, fall]`: `ocv_*_{rise,fall}_constraint`. Read and kept; see
-    /// [`Lvf`] for why a timer matching the reference does not apply it.
+    /// LVF for the check, `[rise, fall]`: `ocv_*_{rise,fall}_constraint`. Read and kept; a POCV
+    /// timer matching the reference at the b6cfa691 pin or later applies it to the check margin
+    /// (see [`Lvf`]; older pins never read it).
     pub lvf: [Lvf; 2],
 }
 
@@ -331,6 +334,12 @@ pub struct Pin {
     pub cap_f: f64,       // same capacitance in Farads (power: net-load summation)
     pub recv: Option<RecvCap>, // CCS receiver model (input pins); None -> use `capacitance`
     pub clock: bool,      // `clock : true` — the cell's clock pin
+    /// `clock_gate_enable_pin : true` (`LibertyPort::isClockGateEnable`): a clock gate's enable.
+    pub clock_gate_enable: bool,
+    /// `clock_gate_test_pin : true` (`LibertyPort::isClockGateTest`): a clock gate's TEST enable
+    /// (scan mode) — a second enable that opens the gate on its own, read beside the functional
+    /// one by the reference's constant propagation and gated-clock power.
+    pub clock_gate_test: bool,
     /// A REGISTER CLOCK by its arcs, whatever `clock` says (`LibertyPort::isRegClk`): the pin a
     /// `rising_edge` / `falling_edge` arc launches from, as a register clock-to-Q or a latch
     /// enable-to-Q — see [`edge_arc_role`]. `clock : true` is optional in Liberty; a hard macro
@@ -1449,6 +1458,8 @@ fn parse_pin(name: String, body: &str, ctx: &Ctx) -> Pin {
         })
     };
     let clock = bool_attr(&own, "clock");
+    let clock_gate_enable = bool_attr(&own, "clock_gate_enable_pin");
+    let clock_gate_test = bool_attr(&own, "clock_gate_test_pin");
     // Liberty puts `function` on the OUTPUT pin, not the cell. It is what makes two cells
     // comparable: a resize must not change what a gate computes.
     let function = simple_attr(&own, "function").filter(|f| !f.is_empty());
@@ -1557,6 +1568,8 @@ fn parse_pin(name: String, body: &str, ctx: &Ctx) -> Pin {
         cap_f,
         recv,
         clock,
+        clock_gate_enable,
+        clock_gate_test,
         function,
         three_state,
         set_clr_from,
@@ -2266,6 +2279,8 @@ fn merged_pin(name: &str, group: &Pin, inner: Option<(&Pin, &str)>) -> Pin {
             p.recv = ip.recv.clone();
         }
         p.clock |= ip.clock;
+        p.clock_gate_enable |= ip.clock_gate_enable;
+        p.clock_gate_test |= ip.clock_gate_test;
         if ip.function.is_some() {
             p.function = ip.function.clone();
         }
@@ -3887,6 +3902,29 @@ mod cell_structure_tests {
         let l = Lib::parse(LIB).unwrap();
         assert_eq!(l.cell("icg").unwrap().clock_gating.as_deref(), Some("latch_posedge"));
         assert_eq!(l.cell("scanff").unwrap().clock_gating, None);
+    }
+
+    // Rule (the reference reader since OpenSTA 58b6e7a): a clock-gate pin's
+    // `clock_gate_test_pin : true` marks it as the gate's TEST enable, read like
+    // `clock_gate_enable_pin` (a true/false attribute, case-blind); a pin without it is not one.
+    // Before, the attribute was not read and the scan enable of an integrated clock gate looked
+    // like any other input.
+    #[test]
+    fn a_clock_gate_test_pin_is_read_beside_the_enable() {
+        let text = r#"library (cg) {
+          cell (icg_te) {
+            clock_gating_integrated_cell : "latch_posedge_precontrol";
+            pin (CLK) { direction : input; clock : true; clock_gate_clock_pin : true; }
+            pin (GATE) { direction : input; clock_gate_enable_pin : true; }
+            pin (SCE) { direction : input; clock_gate_test_pin : TRUE; }
+            pin (GCLK) { direction : output; clock_gate_out_pin : true; }
+          }
+        }"#;
+        let l = Lib::parse(text).unwrap();
+        let c = l.cell("icg_te").unwrap();
+        assert!(c.pins["SCE"].clock_gate_test && !c.pins["SCE"].clock_gate_enable);
+        assert!(c.pins["GATE"].clock_gate_enable && !c.pins["GATE"].clock_gate_test);
+        assert!(!c.pins["CLK"].clock_gate_test && !c.pins["GCLK"].clock_gate_test);
     }
 
     // Rule: scan roles are the `test_cell` pins' `signal_type`, and the only thing taken from it;

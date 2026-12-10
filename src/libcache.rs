@@ -19,7 +19,8 @@ use crate::liberty::{Arc, Cell, ClkEdge, Constraint, Dir, Lib, LibGroups, Lvf, O
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8; 4] = b"VLCP"; // Vyges Liberty Cache — bump the trailing digit on any format change
+const MAGIC: &[u8; 4] = b"VLCQ"; // Vyges Liberty Cache — bump the trailing digit on any format change
+                                 // VLCQ: Pin gained `clock_gate_enable`, `clock_gate_test`.
                                  // VLCP: no layout change; a latch D->Q arc's sense is read as the
                                  //       f11b4276 reference reads it (declared, else data_in by IQ/IQN),
                                  //       so entries parsed under the old rule must not be read back.
@@ -362,7 +363,7 @@ fn enc_pin(w: &mut W, p: &Pin) {
     for c in &p.unmodelled_checks {
         w.s(c);
     }
-    for b in [p.is_reg_clk, p.is_reg_output, p.is_check_clk] {
+    for b in [p.is_reg_clk, p.is_reg_output, p.is_check_clk, p.clock_gate_enable, p.clock_gate_test] {
         w.u8(b as u8);
     }
     for paths in &p.clock_tree_paths {
@@ -419,6 +420,7 @@ fn dec_pin(r: &mut R) -> Option<Pin> {
         unmodelled_checks.push(r.s()?);
     }
     let (is_reg_clk, is_reg_output, is_check_clk) = (r.u8()? != 0, r.u8()? != 0, r.u8()? != 0);
+    let (clock_gate_enable, clock_gate_test) = (r.u8()? != 0, r.u8()? != 0);
     let mut clock_tree_paths: [Vec<Arc>; 2] = [Vec::new(), Vec::new()];
     for paths in &mut clock_tree_paths {
         for _ in 0..r.u64()? {
@@ -433,6 +435,8 @@ fn dec_pin(r: &mut R) -> Option<Pin> {
         cap_f,
         recv,
         clock,
+        clock_gate_enable,
+        clock_gate_test,
         function,
         three_state: None,
         set_clr_from: Vec::new(),
@@ -946,6 +950,24 @@ library (neg) {
                 assert_eq!(b.removal.len(), p.removal.len(), "{cn}/{pn} removal lost");
             }
         }
+    }
+
+    /// A clock gate's enable and test-enable pin flags survive the cache: a flag parsed but not
+    /// encoded is right on the first load and lost on every one after.
+    #[test]
+    fn clock_gate_pin_flags_survive_the_cache() {
+        let lib = Lib::parse(
+            "library(k) { cell (CG) { clock_gating_integrated_cell : latch_posedge;\n\
+             pin (CLK) { direction : input; clock : true; clock_gate_clock_pin : true; }\n\
+             pin (E) { direction : input; clock_gate_enable_pin : true; }\n\
+             pin (TE) { direction : input; clock_gate_test_pin : true; }\n\
+             pin (GCLK) { direction : output; clock_gate_out_pin : true; } } }",
+        )
+        .unwrap();
+        let back = decode(&encode(&lib)).expect("decode");
+        let p = &back.cells["CG"].pins;
+        assert!(p["TE"].clock_gate_test && !p["TE"].clock_gate_enable);
+        assert!(p["E"].clock_gate_enable && !p["E"].clock_gate_test);
     }
 
     /// The cell kinds a filter reads (`is_memory`, `is_pad`, `is_level_shifter`) survive the cache.
