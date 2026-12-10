@@ -8,6 +8,12 @@
 //!    is still open; `NAME {` opens a rule check whose body runs to the matching `}`; inside a body a line
 //!    starting `@` is the rule's description.
 //!
+//!
+//! A file whose first line is `#! tvf` is a script: a Tcl program whose run writes the rule text. Stage 1 runs
+//! it ([`run_script`]: the system's Tcl interpreter with the Vyges implementation of the script commands,
+//! `deck_tvf.tcl`) and reads what it wrote as it reads a file, each line keeping the script file and line that
+//! wrote it.
+//!
 //! Each stage is one function and the driver ([`read_deck`]) only calls them in order.
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
@@ -32,9 +38,24 @@ pub struct Unsettled {
     pub missing_includes: Vec<String>,
     /// Directives left open at the end of a file (an `#IFDEF` without its `#ENDIF`).
     pub unclosed: Vec<String>,
-    /// Files that are scripts (first line `#! tvf`): a Tcl program that writes rules, not rule text. Not read
-    /// here; listed so a caller knows the deck is incomplete without a script front end.
+    /// Encrypted blocks (`#DECRYPT` ... `#ENDCRYPT`), each as `file:line` of its start: text only the vendor
+    /// tool can read. Their lines are not read (not reported as statements or problems); the count says how
+    /// much of the deck went unread.
+    pub encrypted: Vec<String>,
+    /// With encrypted blocks in the deck, the undefined-name findings: a name the readable text never defines
+    /// may be defined in an encrypted block, so these are not deck problems the reader can stand behind.
+    pub maybe_encrypted_names: Vec<String>,
+    /// Names defined (`name = ...`, `LAYER name`, `VARIABLE name`) only on lines a directive left out under the
+    /// options given: an undefined name among them is an option setting, not a deck or reader fault.
+    pub inactive_defs: std::collections::BTreeSet<String>,
+    /// The undefined-name findings whose name is defined only on lines the options left out.
+    pub option_names: Vec<String>,
+    /// Files that are scripts (first line `#! tvf`): a Tcl program that writes rules. Each was read by running
+    /// it (see [`run_script`]) and reading the rule text it wrote.
     pub scripts: Vec<String>,
+    /// What running a script could not do as the deck asked (a command or tool package the reader does not
+    /// have, a script error), each with the deck file and line; read as deck problems.
+    pub script_problems: Vec<String>,
 }
 
 /// A statement of the active deck.
@@ -42,6 +63,10 @@ pub struct Unsettled {
 pub enum Stmt {
     /// A rule check: its name, description lines, and the statements of its body.
     Rule { name: String, desc: Vec<String>, body: Vec<Vec<Tok>>, at: (String, usize) },
+    /// A macro definition `DMACRO name params... { body }`: its name, parameter names and body statements
+    /// (layer operations, or a device property block `[ PROPERTY ... ]`), expanded where `CMACRO name args`
+    /// calls it.
+    Macro { name: String, params: Vec<String>, body: Vec<Vec<Tok>>, at: (String, usize) },
     /// Any other statement, as tokens (`LAYER ...`, `X = ...`, specification statements).
     Plain { toks: Vec<Tok>, at: (String, usize) },
 }
@@ -177,14 +202,30 @@ impl Pre<'_> {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
         if first.strip_prefix("#!").is_some_and(|r| r.trim().eq_ignore_ascii_case("tvf")) {
-            self.un.scripts.push(name);
-            return Ok(());
+            let (lines, problems) = run_script(path, self.env)?;
+            self.un.scripts.push(name.clone());
+            self.un.script_problems.extend(problems);
+            return self.lines(&name, lines.into_iter().map(|l| (l.file, l.no, l.text)), top);
         }
+        self.lines(&name, text.lines().enumerate().map(|(no, raw)| (name.clone(), no + 1, raw.to_string())), top)
+    }
+
+    /// The directive and include pass over one file's lines (a script's lines: the rule text it wrote).
+    fn lines(&mut self, name: &str, raw: impl Iterator<Item = (String, usize, String)>, top: bool) -> std::io::Result<()> {
         // (parent active, this branch taken)
         let mut stack: Vec<(bool, bool)> = Vec::new();
-        let (mut act, mut depth, mut in_block) = (true, 0i64, false);
-        for (no, raw) in text.lines().enumerate() {
-            let line = strip_comments(raw, &mut in_block);
+        let (mut act, mut depth, mut in_block, mut crypt) = (true, 0i64, false, false);
+        for (file, no, raw) in raw {
+            // an encrypted block: skipped whole, to its #ENDCRYPT (its payload may hold anything, comment marks
+            // included)
+            if crypt || raw.trim_start().get(..8).is_some_and(|h| h.eq_ignore_ascii_case("#DECRYPT")) {
+                if !crypt && act {
+                    self.un.encrypted.push(format!("{file}:{no}"));
+                }
+                crypt = !raw.trim_start().get(..9).is_some_and(|h| h.eq_ignore_ascii_case("#ENDCRYPT"));
+                continue;
+            }
+            let line = strip_comments(&raw, &mut in_block);
             let s = line.trim();
             if s.is_empty() {
                 continue;
@@ -234,6 +275,16 @@ impl Pre<'_> {
                 continue;
             }
             if !act {
+                let w: Vec<&str> = s.split_whitespace().take(3).collect();
+                match w.as_slice() {
+                    [n, "=", ..] => {
+                        self.un.inactive_defs.insert(n.to_string());
+                    }
+                    [h, n, ..] if h.eq_ignore_ascii_case("LAYER") || h.eq_ignore_ascii_case("VARIABLE") || h.eq_ignore_ascii_case("DMACRO") => {
+                        self.un.inactive_defs.insert(n.to_string());
+                    }
+                    _ => {}
+                }
                 continue;
             }
             let head = s.split_whitespace().next().unwrap_or("");
@@ -248,7 +299,7 @@ impl Pre<'_> {
                 continue;
             }
             depth = (depth + s.matches('{').count() as i64 - s.matches('}').count() as i64).max(0);
-            self.out.push(Line { file: name.clone(), no: no + 1, text: line.trim_end().to_string() });
+            self.out.push(Line { file, no, text: line.trim_end().to_string() });
         }
         if !stack.is_empty() {
             self.un.unclosed.push(format!("{name}: {} open", stack.len()));
@@ -256,6 +307,68 @@ impl Pre<'_> {
         let _ = top;
         Ok(())
     }
+}
+
+/// The Vyges implementation of the script commands (Tcl), run with the deck by the system's Tcl interpreter.
+const TVF_RUNTIME: &str = include_str!("deck_tvf.tcl");
+
+/// Stage 1 for a script file: run it with the system's Tcl interpreter (`VYGES_TCLSH`, else `tclsh` on PATH)
+/// and the Vyges script commands, and return the rule text it wrote, line by line with the script file and
+/// line that wrote it, and what the run could not do (each a problem with its place). The options map is the
+/// run's environment, as the tool's own run reads its options from the environment. No interpreter: an
+/// error that says so, never an empty deck.
+pub fn run_script(path: &Path, env: &HashMap<String, String>) -> std::io::Result<(Vec<Line>, Vec<String>)> {
+    let tclsh = std::env::var("VYGES_TCLSH").unwrap_or_else(|_| "tclsh".to_string());
+    run_script_with(&tclsh, path, env)
+}
+
+fn run_script_with(tclsh: &str, path: &Path, env: &HashMap<String, String>) -> std::io::Result<(Vec<Line>, Vec<String>)> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!("vyges-deck-tvf-{}-{}", std::process::id(), RUNS.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(&dir)?;
+    let (rt, out) = (dir.join("deck_tvf.tcl"), dir.join("out.txt"));
+    std::fs::write(&rt, TVF_RUNTIME)?;
+    let run = std::process::Command::new(tclsh)
+        .arg(&rt)
+        .arg(path)
+        .arg(&out)
+        .envs(env)
+        .stdin(std::process::Stdio::null())
+        .output();
+    let result = match run {
+        Err(e) => Err(std::io::Error::new(
+            e.kind(),
+            format!(
+                "{}: a script deck (first line `#! tvf`) is a Tcl program and reading it needs a Tcl interpreter; `{tclsh}` could not be run ({e}); install tclsh or set VYGES_TCLSH",
+                path.display()
+            ),
+        )),
+        Ok(o) if !o.status.success() => Err(std::io::Error::other(format!(
+            "{}: the script run failed ({}): {}",
+            path.display(),
+            o.status,
+            String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("")
+        ))),
+        Ok(_) => std::fs::read(&out).map(|b| {
+            let (mut lines, mut problems) = (Vec::new(), Vec::new());
+            for rec in String::from_utf8_lossy(&b).lines() {
+                let mut f = rec.splitn(4, '\t');
+                let (Some(kind), Some(file), Some(no), Some(text)) = (f.next(), f.next(), f.next(), f.next()) else {
+                    problems.push(format!("{}: script run record not read: {rec}", path.display()));
+                    continue;
+                };
+                let no: usize = no.parse().unwrap_or(0);
+                match kind {
+                    "T" => lines.push(Line { file: file.to_string(), no, text: text.to_string() }),
+                    _ => problems.push(format!("{file}:{no} {text}")),
+                }
+            }
+            (lines, problems)
+        }),
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    result
 }
 
 /// Cut one statement's text into tokens.
@@ -324,18 +437,121 @@ pub fn tokens(s: &str) -> Vec<Tok> {
 }
 
 fn opens(s: &str) -> i64 {
-    // parentheses outside quoted strings
-    let mut d = 0;
+    depth(s).0
+}
+
+/// Open parentheses and open square brackets of a statement's text, outside quoted strings.
+fn depth(s: &str) -> (i64, i64) {
+    let (mut p, mut b) = (0, 0);
     let mut in_str = false;
     for c in s.chars() {
         match c {
             '"' => in_str = !in_str,
-            '(' if !in_str => d += 1,
-            ')' if !in_str => d -= 1,
+            '(' if !in_str => p += 1,
+            ')' if !in_str => p -= 1,
+            '[' if !in_str => b += 1,
+            ']' if !in_str => b -= 1,
             _ => {}
         }
     }
-    d
+    (p, b)
+}
+
+/// Collect one statement starting at line `i`, joining lines while a parenthesis or a square bracket is open.
+/// A line starting `}` ends an open parenthesis (it closes the enclosing block), but not an open bracket: a
+/// property block `[ ... ]` holds its own braced `IF (...) { ... } ELSE { ... }` branches.
+fn gather(lines: &[Line], i: &mut usize) -> (String, (String, usize)) {
+    let at = (lines[*i].file.clone(), lines[*i].no);
+    let mut s = lines[*i].text.trim().to_string();
+    loop {
+        let (p, b) = depth(&s);
+        let Some(next) = lines.get(*i + 1).map(|l| l.text.trim()) else { break };
+        // a line starting `[` is the property block of the statement before it (DEVICE, DFM PROPERTY,
+        // NET AREA RATIO): no statement starts with a bracket
+        // RECTANGLE ENCLOSURE writes its GOOD / BAD conditions on the lines after the operation (the deck
+        // language's own layout for it); GOOD and BAD begin no statement, so such a line continues it
+        let first = next.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
+        let cond = (first == "GOOD" || first == "BAD") && {
+            let u = s.to_ascii_uppercase();
+            u.contains("RECTANGLE ENC")
+        };
+        if !(b > 0 || (p > 0 && !next.starts_with('}')) || next.starts_with('[') || cond) {
+            break;
+        }
+        *i += 1;
+        s.push(' ');
+        s.push_str(next);
+    }
+    *i += 1;
+    (s, at)
+}
+
+/// The byte position of the brace that closes the block in a statement holding more `}` than `{`: the first
+/// `}` where the running count goes below zero.
+fn closing_brace(s: &str) -> Option<usize> {
+    let mut n = 0i64;
+    for (k, c) in s.char_indices() {
+        match c {
+            '{' => n += 1,
+            '}' => {
+                n -= 1;
+                if n < 0 {
+                    return Some(k);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A block body after its opener line: description lines (`@ ...`) and statements up to the matching `}`.
+/// Returns (description, body, closed).
+fn block_body(lines: &mut Vec<Line>, i: &mut usize) -> (Vec<String>, Vec<Vec<Tok>>, bool) {
+    let (mut desc, mut body) = (Vec::new(), Vec::new());
+    while *i < lines.len() {
+        let t = lines[*i].text.trim();
+        if t == "}" {
+            *i += 1;
+            return (desc, body, true);
+        }
+        if let Some(d) = t.strip_prefix('@') {
+            desc.push(d.trim().to_string());
+            *i += 1;
+            continue;
+        }
+        let (raw, at) = gather(lines, i);
+        // the block closes on this statement when it closes one brace more than it opens (`]}` after a
+        // property block spanning lines, `X = A }`)
+        let net: i64 = raw.chars().map(|c| match c {
+            '{' => 1,
+            '}' => -1,
+            _ => 0,
+        }).sum();
+        let ended = net < 0 && raw.ends_with('}');
+        // the block may close mid-line with a statement of the deck after the brace (`COPY A } NEXT ...`): the
+        // part before the closing brace ends the body, the rest goes back as a line of its own
+        if net < 0 && !ended {
+            if let Some(cut) = closing_brace(&raw) {
+                let (head, tail) = (raw[..cut].trim_end().to_string(), raw[cut + 1..].trim().to_string());
+                if !head.is_empty() {
+                    body.push(tokens(&head));
+                }
+                if !tail.is_empty() {
+                    lines.insert(*i, Line { file: at.0, no: at.1, text: tail });
+                }
+                return (desc, body, true);
+            }
+        }
+        let st = if ended { raw[..raw.len() - 1].trim_end().to_string() } else { raw };
+        if !st.is_empty() {
+            body.push(tokens(&st));
+        }
+        if ended {
+            return (desc, body, true);
+        }
+    }
+    (desc, body, false)
 }
 
 /// The rule-check opener `NAME {` (optionally followed by an `@` description on the same line).
@@ -347,10 +563,15 @@ enum Rest {
     Body(String),
 }
 
+/// A rule-check name: one word of letters, digits and `_.:-`.
+fn rule_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "_.:-".contains(c))
+}
+
 fn rule_open(s: &str) -> Option<(String, Rest)> {
     let (name, rest) = s.split_once('{')?;
     let name = name.trim();
-    if name.is_empty() || name.contains(char::is_whitespace) || !name.chars().all(|c| c.is_ascii_alphanumeric() || "_.:-".contains(c)) {
+    if !rule_name(name) {
         return None;
     }
     let rest = rest.trim();
@@ -361,26 +582,61 @@ fn rule_open(s: &str) -> Option<(String, Rest)> {
     }))
 }
 
-/// Stage 2: the active lines cut into statements and rule checks.
+/// `DMACRO name params... {` (a body statement may follow the brace): name, parameters, the rest after `{`.
+fn macro_open(s: &str) -> Option<(String, Vec<String>, String)> {
+    let (head, rest) = s.split_once('{')?;
+    let mut w = head.split_whitespace();
+    if !w.next()?.eq_ignore_ascii_case("DMACRO") {
+        return None;
+    }
+    let name = w.next()?.to_string();
+    Some((name, w.map(String::from).collect(), rest.trim().to_string()))
+}
+
+/// Stage 2: the active lines cut into statements, rule checks and macro definitions.
 pub fn statements(lines: &[Line]) -> (Vec<Stmt>, Vec<String>) {
+    let mut lines = lines.to_vec();
+    let lines = &mut lines;
     let mut out = Vec::new();
     let mut problems = Vec::new();
     let mut i = 0;
-    // collect one statement starting at line i, joining lines while a parenthesis is open
-    let gather = |i: &mut usize| -> (String, (String, usize)) {
-        let at = (lines[*i].file.clone(), lines[*i].no);
-        let mut s = lines[*i].text.trim().to_string();
-        while opens(&s) > 0 && *i + 1 < lines.len() && !lines[*i + 1].text.trim().starts_with('}') {
-            *i += 1;
-            s.push(' ');
-            s.push_str(lines[*i].text.trim());
-        }
-        *i += 1;
-        (s, at)
-    };
     while i < lines.len() {
         let s = lines[i].text.trim();
-        if let Some((name, rest)) = rule_open(s) {
+        if let Some((name, params, rest)) = macro_open(s) {
+            let at = (lines[i].file.clone(), lines[i].no);
+            i += 1;
+            let (desc, body, closed) = match rest.strip_suffix('}') {
+                Some(st) => (Vec::new(), if st.trim().is_empty() { Vec::new() } else { vec![tokens(st)] }, true),
+                None => {
+                    // a statement opened on the opener line (`{[` starting a property block) goes on in the lines
+                    // after it: joined to the next line, read as one statement
+                    let joined = !rest.trim().is_empty() && depth(&rest) != (0, 0) && i < lines.len();
+                    if joined {
+                        lines[i].text = format!("{} {}", rest.trim(), lines[i].text.trim());
+                    }
+                    let (d, mut b, c) = block_body(lines, &mut i);
+                    if !rest.is_empty() && !joined {
+                        b.insert(0, tokens(&rest));
+                    }
+                    (d, b, c)
+                }
+            };
+            if !desc.is_empty() {
+                problems.push(format!("{}:{} macro {name}: description lines in a macro body", at.0, at.1));
+            }
+            if !closed {
+                problems.push(format!("{}:{} macro {name}: no closing brace", at.0, at.1));
+            }
+            out.push(Stmt::Macro { name, params, body, at });
+            continue;
+        }
+        // `NAME {` on one line, or `NAME` alone with the brace opening the next line
+        let next_brace = lines.get(i + 1).map(|l| l.text.trim()).filter(|n| rule_name(s) && n.starts_with('{'));
+        let opener = match next_brace {
+            Some(n) => rule_open(&format!("{s} {n}")).map(|o| (o, 2)),
+            None => rule_open(s).map(|o| (o, 1)),
+        };
+        if let Some(((name, rest), used)) = opener {
             let at = (lines[i].file.clone(), lines[i].no);
             let mut desc: Vec<String> = Vec::new();
             let mut body = Vec::new();
@@ -400,33 +656,12 @@ pub fn statements(lines: &[Line]) -> (Vec<Stmt>, Vec<String>) {
                     }
                 }
             }
-            i += 1;
-            if closed {
-                out.push(Stmt::Rule { name, desc, body, at });
-                continue;
-            }
-            while i < lines.len() {
-                let t = lines[i].text.trim();
-                if t == "}" {
-                    i += 1;
-                    closed = true;
-                    break;
-                }
-                if let Some(d) = t.strip_prefix('@') {
-                    desc.push(d.trim().to_string());
-                    i += 1;
-                    continue;
-                }
-                let (st, _) = gather(&mut i);
-                let st = st.trim_end_matches('}').trim_end().to_string();
-                let ended = st.len() < lines[i - 1].text.trim().len() && lines[i - 1].text.trim().ends_with('}');
-                if !st.is_empty() {
-                    body.push(tokens(&st));
-                }
-                if ended {
-                    closed = true;
-                    break;
-                }
+            i += used;
+            if !closed {
+                let (d, b, c) = block_body(lines, &mut i);
+                desc.extend(d);
+                body.extend(b);
+                closed = c;
             }
             if !closed {
                 problems.push(format!("{}:{} rule {name}: no closing brace", at.0, at.1));
@@ -434,11 +669,19 @@ pub fn statements(lines: &[Line]) -> (Vec<Stmt>, Vec<String>) {
             out.push(Stmt::Rule { name, desc, body, at });
             continue;
         }
-        let (st, at) = gather(&mut i);
-        if opens(&st) != 0 {
+        let (st, at) = gather(lines, &mut i);
+        let (p, b) = depth(&st);
+        if p != 0 {
             problems.push(format!("{}:{} unbalanced parentheses", at.0, at.1));
         }
-        out.push(Stmt::Plain { toks: tokens(&st), at });
+        if b != 0 {
+            problems.push(format!("{}:{} unbalanced square brackets", at.0, at.1));
+        }
+        let toks = tokens(&st);
+        if let Some(Tok::Sym(h)) = toks.first().filter(|t| matches!(t, Tok::Sym(h) if ["[", "]", "{", "}"].contains(&h.as_str()))) {
+            problems.push(format!("{}:{} statement starts with `{h}`: not a statement the reader knows", at.0, at.1));
+        }
+        out.push(Stmt::Plain { toks, at });
     }
     (out, problems)
 }
@@ -473,7 +716,37 @@ pub fn symbols(stmts: &[Stmt]) -> Symbols {
     for st in stmts {
         match st {
             Stmt::Plain { toks, .. } => take(toks),
-            Stmt::Rule { body, .. } => body.iter().for_each(|t| take(t)),
+            Stmt::Rule { body, .. } | Stmt::Macro { body, .. } => body.iter().for_each(|t| take(t)),
+        }
+    }
+    // a macro whose body assigns to one of its parameters (`P_OUT = ...`) defines, at each CMACRO call, the
+    // layer its argument names there
+    let outputs: HashMap<&str, Vec<usize>> = stmts
+        .iter()
+        .filter_map(|st| {
+            let Stmt::Macro { name, params, body, .. } = st else { return None };
+            let outs: Vec<usize> = params
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| body.iter().any(|t| matches!((t.first(), t.get(1)), (Some(Tok::Word(w)), Some(Tok::Sym(e))) if w == *p && e == "=")))
+                .map(|(i, _)| i)
+                .collect();
+            (!outs.is_empty()).then_some((name.as_str(), outs))
+        })
+        .collect();
+    let calls = stmts.iter().flat_map(|st| match st {
+        Stmt::Plain { toks, .. } => vec![&toks[..]],
+        Stmt::Rule { body, .. } | Stmt::Macro { body, .. } => body.iter().map(|b| &b[..]).collect(),
+    });
+    for t in calls {
+        if let (Some(Tok::Word(c)), Some(Tok::Word(m))) = (t.first(), t.get(1)) {
+            if c.eq_ignore_ascii_case("CMACRO") {
+                for &i in outputs.get(m.as_str()).into_iter().flatten() {
+                    if let Some(Tok::Word(a)) = t.get(2 + i) {
+                        sy.layers.insert(a.clone());
+                    }
+                }
+            }
         }
     }
     sy
@@ -568,10 +841,127 @@ pub fn signature(items: &[Item]) -> String {
     v.join(" ")
 }
 
+/// A word that cannot be an operation keyword: it holds an underscore. (Keywords may hold digits, as
+/// `CONVEX EDGE L ANGLE1 == 90 ANGLE2 == 90` shows, but none seen in the decks holds an underscore.)
+fn name_like(w: &str) -> bool {
+    w.contains('_')
+}
+
+/// What the undefined-name check reads of a statement: its label, expressions, local names and place.
+type StmtView<'a> = (String, Vec<&'a [Tok]>, &'a [String], &'a (String, usize));
+
+/// Stage 3c: names an expression uses that nothing defines. Expressions are the right side of an assignment
+/// and each statement of a rule or macro body (a macro's parameters are defined inside it); a device property
+/// block is not an expression. Only name-like words are judged (see [`name_like`]): a letters-only word is
+/// indistinguishable from a keyword without a keyword list.
+pub fn undefined(stmts: &[Stmt], sy: &Symbols) -> Vec<String> {
+    let macros: std::collections::HashSet<&str> =
+        stmts.iter().filter_map(|st| if let Stmt::Macro { name, .. } = st { Some(name.as_str()) } else { None }).collect();
+    let expr = |toks: &[Tok], local: &[String], out: &mut Vec<String>| {
+        if matches!(toks.first(), Some(Tok::Sym(b)) if b == "[") {
+            return;
+        }
+        let body = match (toks.first(), toks.get(1)) {
+            (Some(Tok::Word(_)), Some(Tok::Sym(e))) if e == "=" => &toks[2..],
+            _ => toks,
+        };
+        // statements whose words are device, model, property, net or function names and tolerances, not layers:
+        // TRACE PROPERTY, LVS ..., DFM FUNCTION definitions
+        let head: Vec<String> = toks.iter().take(2).filter_map(|t| if let Tok::Word(w) = t { Some(w.to_ascii_uppercase()) } else { None }).collect();
+        if matches!(head.first().map(String::as_str), Some("TRACE" | "LVS")) || head == ["DFM", "FUNCTION"] {
+            return;
+        }
+        // after PRINT or RDB, the first word no symbol defines is the report file a DENSITY or NET AREA RATIO
+        // writes; after NET (not NET AREA), words no symbol defines are net names (`NET L LVS_POWER_NAME`)
+        let (mut file, mut nets) = (false, false);
+        // a bracket of a device statement (LVS ..., DEVICE, TRACE PROPERTY) or one opening with PROPERTY holds a
+        // property program: its names are properties and its own locals, not layers
+        let device = matches!(body.first(), Some(Tok::Word(h)) if ["LVS", "DEVICE", "TRACE"].iter().any(|d| h.eq_ignore_ascii_case(d)));
+        let (mut depth, mut skip_at) = (0usize, None::<usize>);
+        for (k, t) in body.iter().enumerate() {
+            match t {
+                Tok::Sym(b) if b == "[" => {
+                    depth += 1;
+                    // a property program: in a device statement, opening with PROPERTY, or opening with an
+                    // assignment `[ name = ... ]` (DFM PROPERTY's property definitions)
+                    let program = device
+                        || matches!(body.get(k + 1), Some(Tok::Word(p)) if p.eq_ignore_ascii_case("PROPERTY"))
+                        || matches!((body.get(k + 1), body.get(k + 2)), (Some(Tok::Word(_)), Some(Tok::Sym(e))) if e == "=");
+                    if skip_at.is_none() && program {
+                        skip_at = Some(depth);
+                    }
+                    continue;
+                }
+                Tok::Sym(b) if b == "]" => {
+                    if skip_at == Some(depth) {
+                        skip_at = None;
+                    }
+                    depth = depth.saturating_sub(1);
+                    continue;
+                }
+                _ => {}
+            }
+            if skip_at.is_some() {
+                continue;
+            }
+            let Tok::Word(w) = t else { continue };
+            let defined = sy.layers.contains(w) || sy.variables.contains(w) || macros.contains(w.as_str()) || local.contains(w);
+            if w.eq_ignore_ascii_case("PRINT") || w.eq_ignore_ascii_case("RDB") {
+                file = true;
+                continue;
+            }
+            if w.eq_ignore_ascii_case("NET") {
+                nets = !matches!(body.get(k + 1), Some(Tok::Word(a)) if a.eq_ignore_ascii_case("AREA"));
+                continue;
+            }
+            if !defined && file {
+                file = false;
+                continue;
+            }
+            if name_like(w) && !defined && !nets && !out.contains(w) {
+                out.push(w.clone());
+            }
+        }
+    };
+    let mut problems = Vec::new();
+    for st in stmts {
+        let (what, bodies, local, at): StmtView = match st {
+            Stmt::Plain { toks, at } if matches!(toks.get(1), Some(Tok::Sym(e)) if e == "=") => (String::new(), vec![&toks[..]], &[], at),
+            Stmt::Plain { .. } => continue,
+            Stmt::Rule { name, body, at, .. } => (format!(" rule {name}"), body.iter().map(|b| &b[..]).collect(), &[], at),
+            Stmt::Macro { name, params, body, at } => (format!(" macro {name}"), body.iter().map(|b| &b[..]).collect(), &params[..], at),
+        };
+        let mut names: Vec<String> = Vec::new();
+        for b in bodies {
+            expr(b, local, &mut names);
+        }
+        for n in names {
+            problems.push(format!("{}:{}{what}: undefined name `{n}` (no LAYER, derived layer, VARIABLE or macro defines it)", at.0, at.1));
+        }
+    }
+    problems
+}
+
+/// Split undefined-name findings into those whose name the options left out of the deck (defined only on
+/// inactive lines) and the rest.
+pub fn split_option_names(found: Vec<String>, inactive: &std::collections::BTreeSet<String>) -> (Vec<String>, Vec<String>) {
+    found.into_iter().partition(|p| p.split('`').nth(1).is_some_and(|n| inactive.contains(n)))
+}
+
 /// The two stages in order.
 pub fn read_deck(top: &Path, env: &HashMap<String, String>) -> std::io::Result<(Vec<Stmt>, Unsettled, Vec<String>)> {
     let (lines, un) = preprocess(top, env)?;
     let (stmts, problems) = statements(&lines);
+    let mut problems = [un.script_problems.clone(), problems].concat();
+    let mut un = un;
+    let names = undefined(&stmts, &symbols(&stmts));
+    let (opt, names) = split_option_names(names, &un.inactive_defs);
+    un.option_names = opt;
+    if un.encrypted.is_empty() {
+        problems.extend(names);
+    } else {
+        un.maybe_encrypted_names = names;
+    }
     Ok((stmts, un, problems))
 }
 
@@ -599,6 +989,13 @@ mod tests {
         for st in stmts {
             match st {
                 Stmt::Plain { toks, .. } => out += &format!("{}\n", line(toks)),
+                Stmt::Macro { name, params, body, .. } => {
+                    out += &format!("DMACRO {name} {} {{\n", params.join(" "));
+                    for b in body {
+                        out += &format!("{}\n", line(b));
+                    }
+                    out += "}\n";
+                }
                 Stmt::Rule { name, desc, body, .. } => {
                     out += &format!("{name} {{\n");
                     for d in desc {
@@ -624,6 +1021,7 @@ mod tests {
             .map(|st| match st {
                 Stmt::Plain { toks, .. } => (None, &[][..], vec![&toks[..]]),
                 Stmt::Rule { name, desc, body, .. } => (Some(name.as_str()), &desc[..], body.iter().map(|b| &b[..]).collect()),
+                Stmt::Macro { name, params, body, .. } => (Some(name.as_str()), &params[..], body.iter().map(|b| &b[..]).collect()),
             })
             .collect()
     }
@@ -641,14 +1039,14 @@ mod tests {
     fn parse_print_parse_round_trip() {
         let top = deck(&[(
             "rt.cal",
-            "LAYER M1 15\nLAYER MAP 15 DATATYPE == 2 1015 // a comment\nVARIABLE S 0.05\n\
+            "LAYER M1 15\nLAYER M2 16\nLAYER MAP 15 DATATYPE == 2 1015 // a comment\nVARIABLE S 0.05\n\
              X = (M1 AND\n  (M1 NOT M2)) INTERACT \"q n\" /* block */\n\
              R.1 { @ first line\n @ second line\n EXT X < S ABUT < 90 SINGULAR\n Y = SIZE X BY -0.01\n AREA Y < 1e-3\n}\n\
              R.2 { INT X <= 0.1 OPPOSITE }\n3PU_a = X OR M1\n",
         )]);
         let (a, _, problems) = read_deck(&top, &HashMap::new()).unwrap();
         assert!(problems.is_empty(), "{problems:?}");
-        assert_eq!(a.len(), 7, "{a:?}");
+        assert_eq!(a.len(), 8, "{a:?}");
         let (b, problems) = reread(&print(&a));
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(shape(&a), shape(&b), "printed:\n{}", print(&a));
@@ -743,6 +1141,18 @@ mod tests {
         assert_eq!(toks[2], Tok::Str("m1//x".into()), "a string keeps its //");
     }
 
+    /// Rule: a RECTANGLE ENCLOSURE statement takes the GOOD / BAD lines after it (each begins with a keyword
+    /// no statement starts with); a GOOD line after any other statement is not joined.
+    #[test]
+    fn rectangle_enclosure_good_lines_join() {
+        let top = deck(&[("re.cal", "R1 {\n  X = RECTANGLE ENC A B ABUT<90 OUTSIDE ALSO\n  GOOD 0.01 OPPOSITE 0.04 OPPOSITE\n  good 0.02 0.02 0.02 0.02\n  Y = X OR A\n}\nZ = A OR B\nGOOD 1\n")]);
+        let (st, _, _) = read_deck(&top, &env(&[])).unwrap();
+        let Stmt::Rule { body, .. } = &st[0] else { panic!() };
+        assert_eq!(body.len(), 2, "{body:?}");
+        assert_eq!(body[0].len(), 21, "{:?}", body[0]);
+        assert!(st.len() == 3, "{st:?}");
+    }
+
     /// Rule: comment stripping walks characters, so non-ASCII text in a comment or string is kept or dropped
     /// whole (no byte-boundary panic).
     #[test]
@@ -752,15 +1162,75 @@ mod tests {
         assert_eq!(strip_comments("X /* é */ Y", &mut b), "X  Y");
     }
 
-    /// Rule: a file whose first non-empty line is `#! tvf` is a script (Tcl that writes rules); it is not read
-    /// as rule text and is reported; the including deck carries on after it.
+    /// Rule (from the decks; the tool runs a script deck and compiles the rule text it writes): a file whose
+    /// first non-empty line is `#! tvf` is a Tcl program; its run writes the deck. RULECHECK writes `name {`,
+    /// its body's statements and `}`; SETLAYER writes `name = expr`; OUTLAYER writes its words (a quoted word is
+    /// rule text, not a string); `@` a description; VERBATIM its text as is, and directives in it act as in
+    /// any file; the commands answer in lower case too; loops and conditions are Tcl's; the options map is the
+    /// run's environment. Each rule keeps the script file and the line of the Tcl that wrote it.
     #[test]
-    fn script_files_are_reported_not_read() {
-        let top = deck(&[("t5.cal", "INCLUDE $D/s.cal\nR1 {\n}\n"), ("s.cal", "\n#!  TVF\nRULECHECK X {\nR2 {\n}\n")]);
+    fn script_decks_are_run_and_read() {
+        let top = deck(&[
+            ("t5.cal", "INCLUDE $D/s.cal\nR1 {\n INT M1 < 1\n}\n"),
+            (
+                "s.cal",
+                "\n#!  TVF\nnamespace import tvf::*\nVERBATIM {\n#DEFINE FAST\nLAYER M1 10\n}\n\
+                 foreach i {1 2} {\n  RULECHECK R.$i {\n    @ spacing $i\n    SETLAYER X = M1 AND M1\n    OUTLAYER \"EXT X < 0.$i\"\n  }\n}\n\
+                 if {$env(STACK) ne \"a\"} { RULECHECK R.no { OUTLAYER M1 } }\n\
+                 rulecheck R.lc { setlayer Y = M1 NOT M1\n  OUTLAYER Y }\n\
+                 VERBATIM {\n#IFDEF FAST\nR.v { INT M1 < 0.1 }\n#ENDIF\n}\nputs \"a transcript line, not rule text\"\n",
+            ),
+        ]);
         let d = top.parent().unwrap().to_str().unwrap().to_string();
-        let (st, un, probs) = read_deck(&top, &env(&[("D", &d)])).unwrap();
+        let (st, un, probs) = read_deck(&top, &env(&[("D", &d), ("STACK", "a")])).unwrap();
+        assert!(probs.is_empty(), "{probs:?}");
         assert_eq!(un.scripts, ["s.cal"]);
-        assert!(probs.is_empty() && st.len() == 1, "only R1: {st:?}");
+        let names: Vec<(&str, &str, usize)> = st
+            .iter()
+            .filter_map(|s| if let Stmt::Rule { name, at, .. } = s { Some((name.as_str(), at.0.as_str(), at.1)) } else { None })
+            .collect();
+        assert_eq!(names, [("R.1", "s.cal", 9), ("R.2", "s.cal", 9), ("R.lc", "s.cal", 16), ("R.v", "s.cal", 20), ("R1", "t5.cal", 2)]);
+        let Stmt::Rule { desc, body, .. } = &st[1] else { panic!("{:?}", st[1]) };
+        assert_eq!(desc, &["spacing 1"]);
+        assert_eq!(body[1], tokens("EXT X < 0.1"), "a quoted OUTLAYER word is rule text");
+        assert!(matches!(&st[0], Stmt::Plain { toks, at } if toks[0] == Tok::Word("LAYER".into()) && at.1 == 6), "{:?}", st[0]);
+        let (st, _, _) = read_deck(&top, &env(&[("D", &d), ("STACK", "b")])).unwrap();
+        assert!(st.iter().any(|s| matches!(s, Stmt::Rule { name, .. } if name == "R.no")), "the option reaches the script");
+    }
+
+    /// Rule (from the tool's own expansion of a public script deck, compared line by line): `@` writes its
+    /// words in Tcl list form, so a braced word keeps its braces and a lone bracket comes out quoted.
+    #[test]
+    fn script_description_words_in_list_form() {
+        let top = deck(&[("t15.cal", "#! tvf\nnamespace import tvf::*\nRULECHECK A {\n@ inside the {SIZE x BY 2um} area \\[ a > 2 \\]\nOUTLAYER M1\n}\n")]);
+        let (st, _, _) = read_deck(&top, &env(&[])).unwrap();
+        let Stmt::Rule { desc, .. } = &st[0] else { panic!("{st:?}") };
+        assert_eq!(desc, &["inside the {SIZE x BY 2um} area {[} a > 2 \\]"]);
+    }
+
+    /// Rule: what a script run cannot do is a problem with its place, never a silent gap: a command the
+    /// reader does not have, a tool package, and a script error (the text written before it is still read).
+    #[test]
+    fn script_problems_have_places() {
+        let top = deck(&[(
+            "t12.cal",
+            "#! tvf\nnamespace import tvf::*\nRULECHECK A { OUTLAYER \"INT M1 < 1\" }\nVENDOR_THING x\npackage require ToolPkg\nVERBATIM {LAYER M1 1}\nerror boom\nRULECHECK B { OUTLAYER M1 }\n",
+        )]);
+        let (st, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert_eq!(probs.len(), 3, "{probs:?}");
+        assert!(probs[0].starts_with("t12.cal:4 ") && probs[0].contains("`VENDOR_THING`"), "{probs:?}");
+        assert!(probs[1].starts_with("t12.cal:5 ") && probs[1].contains("`ToolPkg`"), "{probs:?}");
+        assert!(probs[2].starts_with("t12.cal:7 ") && probs[2].contains("boom"), "{probs:?}");
+        assert_eq!(st.len(), 2, "A and the LAYER statement, nothing after the error: {st:?}");
+    }
+
+    /// Rule: without a Tcl interpreter a script deck is refused with an error that says so; it is never
+    /// read as an empty deck.
+    #[test]
+    fn script_without_an_interpreter_is_refused() {
+        let top = deck(&[("t13.cal", "#! tvf\nRULECHECK A { OUTLAYER M1 }\n")]);
+        let e = run_script_with("/nonexistent/vyges-no-tclsh", &top, &env(&[])).unwrap_err();
+        assert!(e.to_string().contains("needs a Tcl interpreter"), "{e}");
     }
 
     /// Rule (from usage; no spec is public): a word is an operand when the deck declares it as a layer, derives
@@ -780,14 +1250,235 @@ mod tests {
         assert_eq!(sig(&crate::deck::tokens("external X M1 < S projecting > 0")), "EXT L L < n PROJ > n", "long spellings read as short");
     }
 
+    /// Rule (from the decks: the LVS ERC checks of a public kit are written this way): a rule check's opening
+    /// brace may stand on the line after its name; `NAME` alone followed by a line starting `{` opens the rule
+    /// just as `NAME {` does, with the rest of the brace line read as on an opener line.
+    #[test]
+    fn rule_opener_brace_on_the_next_line() {
+        let top = deck(&[("t7.cal", "X = A AND B\nerc_a\n{\n @ first\n X NOT C\n}\nerc_b\n{ @ second\n (A NOT B) NOT C\n}\n")]);
+        let (st, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert!(probs.is_empty(), "{probs:?}");
+        assert_eq!(st.len(), 3, "{st:?}");
+        let Stmt::Rule { name, desc, body, at } = &st[1] else { panic!("{:?}", st[1]) };
+        assert_eq!((name.as_str(), desc.len(), body.len(), at.1), ("erc_a", 1, 1, 2));
+        let Stmt::Rule { name, desc, body, .. } = &st[2] else { panic!("{:?}", st[2]) };
+        assert_eq!((name.as_str(), desc[0].as_str(), body.len()), ("erc_b", "second", 1));
+    }
+
+    /// Rule: a statement cannot start with a bracket or a brace; one that does is text the reader did not
+    /// take in (a body whose opener it missed) and is reported, never dropped silently. (A bracket line after
+    /// a statement is that statement's property block; only one with no statement before it stands alone.)
+    #[test]
+    fn statements_starting_with_a_bracket_or_brace_are_problems() {
+        let top = deck(&[("t8.cal", "[ PROPERTY W\n]\nX = A\n}\n{ Y = B }\n")]);
+        let (_, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert_eq!(probs.len(), 3, "`}}`, `[ ... ]` (joined while open) and `{{` each reported: {probs:?}");
+        assert!(probs.iter().all(|p| p.contains("starts with")), "{probs:?}");
+    }
+
+    /// Rule: script global variables (set / exists / get) hold values for the run; the reader runs one deck, so
+    /// a variable exists only once the deck sets it, and a deck testing one first takes its other branch.
+    /// Invented names.
+    #[test]
+    fn script_global_variables() {
+        let top = deck(&[("t14.cal", "#! tvf\nnamespace import tvf::*\nset A_W 1\nif { [ tvf::exists_global_variable G_ONE ] } { set A_W [ tvf::get_global_variable G_ONE ] }\ntvf::set_global_variable G_TWO 3\nif { [ tvf::exists_global_variable G_TWO ] } { VERBATIM \"LAYER L_[tvf::get_global_variable G_TWO] $A_W\" }\n")]);
+        let (st, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert!(probs.is_empty(), "{probs:?}");
+        assert_eq!(st.len(), 1, "{st:?}");
+        let Stmt::Plain { toks, .. } = &st[0] else { panic!("{:?}", st[0]) };
+        assert_eq!(toks, &tokens("LAYER L_3 1"));
+    }
+
+    /// Rule (from the decks): a macro whose property block opens on the opener line (`DMACRO M p {[`) reads the
+    /// block as one statement through to `]}`. Invented names.
+    #[test]
+    fn property_block_opening_on_the_macro_line() {
+        let top = deck(&[("t22.cal", "LAYER A_1 1\nDMACRO M_P dev_a {[\n  PROPERTY w\n  w = PERIM_X(dev_a, dev_a) / 2\n]}\nX_1 = A_1 OR A_1\n")]);
+        let (st, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert!(probs.is_empty(), "{probs:?}");
+        assert_eq!(st.len(), 3, "{st:?}");
+    }
+
+    /// Rule (from the decks): a rule check may close mid-line with a deck statement after its brace
+    /// (`COPY A_1 } ERC SELECT CHECK R_ONE`); the statement after the brace is the deck's, not the rule's.
+    /// Invented names.
+    #[test]
+    fn block_closing_mid_line() {
+        let top = deck(&[("t21.cal", "LAYER A_1 1\nR_ONE {@ text\n COPY A_1 } X_1 = A_1 OR A_1\nY_1 = X_1 AND A_1\n")]);
+        let (st, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert!(probs.is_empty(), "{probs:?}");
+        assert_eq!(st.len(), 4, "{st:?}");
+    }
+
+    /// Rule (from the decks): a macro whose body assigns to one of its parameters defines, at each CMACRO call,
+    /// the layer its argument names. Invented names.
+    #[test]
+    fn cmacro_output_parameters_define_layers() {
+        let top = deck(&[("t19.cal", "LAYER A_1 1\nDMACRO M_O p_in p_out {\n p_out = p_in OR p_in\n}\nCMACRO M_O A_1 B_OUT\nC_1 = B_OUT AND A_1\nCONNECT B_OUT A_1\n")]);
+        let (_, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert!(probs.is_empty(), "{probs:?}");
+    }
+
+    /// Rule: a name defined only in a branch the options leave out is an option setting, not a deck problem:
+    /// its uses are set apart. Invented names.
+    #[test]
+    fn names_defined_only_under_unset_options() {
+        let top = deck(&[("t18.cal", "LAYER A_1 1\n#IFDEF $OPT_Z\nX_1 = A_1 OR A_1\n#ENDIF\nY_1 = X_1 AND A_1\nZ_1 = B_9 OR A_1\n")]);
+        let (_, un, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert_eq!(probs.len(), 1, "{probs:?}");
+        assert!(probs[0].contains("B_9"), "{probs:?}");
+        assert_eq!(un.option_names.len(), 1, "{un:?}");
+    }
+
+    /// Rule (from the decks): a bracket opening with an assignment (`[ p_n = AREA(A_1) ]`, DFM PROPERTY's
+    /// property definitions) is a property program: the name it assigns is a property, not a layer. Invented.
+    #[test]
+    fn bracket_assignments_are_property_programs() {
+        let top = deck(&[("t17.cal", "LAYER A_1 1\nX_1 = DFM PROPERTY A_1 [ p_n = AREA(A_1) ]\n   [ q_n = p_n * 2 ]\nY_1 = INT [ B_9 ] < 0.1\n")]);
+        let (_, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert_eq!(probs.len(), 1, "{probs:?}");
+        assert!(probs[0].contains("B_9"), "{probs:?}");
+    }
+
+    /// Rule: TRACE PROPERTY, LVS and DFM FUNCTION statements name devices, models, properties and tolerances,
+    /// not layers; with encrypted blocks in the deck an undefined name may be defined in one, so it is set apart,
+    /// not reported as a problem. Invented names.
+    #[test]
+    fn device_statements_and_names_hidden_by_encryption() {
+        let top = deck(&[("t15.cal", "LAYER A_1 1\nDMACRO M_D dev_a {\nTRACE PROPERTY dev_a(m_x) l l TOL_V ABSOLUTE\n}\nLVS REDUCE dev_a(m_x) SERIES YES\nX_1 = A_1 OR B_9\n")]);
+        let (_, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert_eq!(probs.len(), 1, "{probs:?}");
+        assert!(probs[0].contains("B_9"), "{probs:?}");
+        let top = deck(&[("t16.cal", "LAYER A_1 1\n#DECRYPT 'zz\n#ENDCRYPT\nX_1 = A_1 OR B_9\n")]);
+        let (_, un, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert!(probs.is_empty(), "{probs:?}");
+        assert_eq!(un.maybe_encrypted_names.len(), 1, "{un:?}");
+    }
+
+    /// Rule: an encrypted block (`#DECRYPT` ... `#ENDCRYPT`) is readable only by the vendor tool: its lines
+    /// are skipped and the block counted, not read as statements with unbalanced brackets. Invented payload.
+    #[test]
+    fn encrypted_blocks_are_counted_not_read() {
+        let top = deck(&[("t13.cal", "LAYER A 1\n#DECRYPT 'x[(]9!\n![[(\"q\n(]]//*z\n#ENDCRYPT\nX = A OR A\n")]);
+        let (st, un, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert!(probs.is_empty(), "{probs:?}");
+        assert_eq!(st.len(), 2, "{st:?}");
+        assert_eq!(un.encrypted.len(), 1, "{un:?}");
+    }
+
+    /// Rule (from the decks): a macro body may close on the line that ends a property block spanning lines
+    /// (`]}`); the statements after it are the deck's again. Invented names.
+    #[test]
+    fn block_closes_after_a_property_block_on_its_last_line() {
+        let top = deck(&[("t11.cal", "DMACRO P_A dev_a term_b rest_c {\n[\n   PROPERTY l, w\n   w = PERIM_CO( rest_c ,  term_b )\n   l = AREA( dev_a )/ w\n]}\nX_Y = A OR B\n")]);
+        let (st, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert!(probs.is_empty(), "{probs:?}");
+        assert_eq!(st.len(), 2, "{st:?}");
+    }
+
+    /// Rule (from the decks): the bracket of a device statement (LVS PROPERTY / LVS REDUCE, DEVICE, TRACE
+    /// PROPERTY), or a bracket opening with PROPERTY, holds a property program whose names are its own; a
+    /// layer-expression bracket (`INT [ L ] ...`) is still checked. Invented names.
+    #[test]
+    fn property_programs_are_not_layer_expressions() {
+        let top = deck(&[("t12.cal", "DMACRO P_B dev_t dev_n {\nLVS PROPERTY INITIALIZE dev_t(dev_n) [\n   property l, cpp\n   in_l = IN_VAL(l)\n   l = in_l\n]\nLVS REDUCE dev_t(dev_n) PARALLEL YES [ TOLERANCE p_la 0 ]\n}\nLAYER A_1 1\nX = INT [ A_1 ] < 0.1\nY = INT [ NO_SUCH ] < 0.1\n")]);
+        let (_, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert_eq!(probs.len(), 1, "{probs:?}");
+        assert!(probs[0].contains("NO_SUCH"), "{probs:?}");
+    }
+
+    /// Rule (from the decks): `DMACRO name params... { body }` defines a macro: its body statements are layer
+    /// operations or a device property block, read as statements of the macro, not of the deck.
+    #[test]
+    fn dmacro_is_read_as_a_macro() {
+        let top = deck(&[("t9.cal", "DMACRO M_ENC LAY_A LAY_B D {\n X = LAY_A INSIDE EDGE LAY_B\n ENC LAY_A X < D\n}\n             DMACRO P_W seed sd {\n  [PROPERTY W,L\n  W = PERIM_CO(seed,sd)/2\n  L = AREA(seed)/W\n  ]\n}\nR { CMACRO M_ENC A B 0.1 }\n")]);
+        let (st, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert!(probs.is_empty(), "{probs:?}");
+        assert_eq!(st.len(), 3, "{st:?}");
+        let Stmt::Macro { name, params, body, at } = &st[0] else { panic!("{:?}", st[0]) };
+        assert_eq!((name.as_str(), params.len(), body.len(), at.1), ("M_ENC", 3, 2, 1));
+        let Stmt::Macro { name, body, .. } = &st[1] else { panic!("{:?}", st[1]) };
+        assert_eq!((name.as_str(), body.len()), ("P_W", 1), "the property block is one statement");
+        assert_eq!(body[0].first(), Some(&Tok::Sym("[".into())));
+        let (b, problems) = reread(&print(&st));
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(shape(&st), shape(&b));
+    }
+
+    /// Rule (from the decks): a DEVICE statement's property block `[ PROPERTY ... ]` may start on the next line
+    /// and span lines, holding braced `IF (...) { ... } ELSE { ... }` branches; the whole block belongs to the
+    /// DEVICE statement.
+    #[test]
+    fn device_property_block_on_following_lines() {
+        let top = deck(&[("t10.cal", "DEVICE D(d1) dio A(POS) B(NEG)\n   [PROPERTY A, P\n   A = area(B)\n   IF (A == 0) {\n P = 0\n }ELSE{\n P = perimeter(B)\n }\n   ]\nZ = A OR B\n")]);
+        let (st, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert!(probs.is_empty(), "{probs:?}");
+        assert_eq!(st.len(), 2, "{st:?}");
+        let Stmt::Plain { toks, .. } = &st[0] else { panic!() };
+        assert_eq!(toks.last(), Some(&Tok::Sym("]".into())));
+    }
+
+    /// Rule: a word in an expression that holds an underscore cannot be an operation keyword, so it
+    /// names an operand; when no LAYER, derived layer, VARIABLE or macro parameter defines it, the reader reports
+    /// it (an undefined layer would otherwise read as part of a keyword phrase and the rule go wrong silently).
+    #[test]
+    fn undefined_operand_names_are_problems() {
+        let top = deck(&[("t11.cal", "LAYER PO_LS 10\nLAYER M1 11\nVARIABLE S_1 0.1\nR {\n X = AA_LS OR PO_LS\n EXT X < S_1 ABUT<90\n}\n             DMACRO E LAY_A D {\n ENC LAY_A M1 < D\n}\nY = M1 AND M2_X\n")]);
+        let (_, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert_eq!(probs.len(), 2, "{probs:?}");
+        assert!(probs[0].contains("t11.cal:4 rule R") && probs[0].contains("`AA_LS`"), "{probs:?}");
+        assert!(probs[1].contains("t11.cal:11") && probs[1].contains("`M2_X`"), "{probs:?}");
+    }
+
+    /// Rule (from the decks): keywords may hold digits (`ANGLE1`, `ANGLE2` of CONVEX EDGE); the first word no
+    /// symbol defines after PRINT (DENSITY, NET AREA RATIO) or RDB is a report file name; words after NET are
+    /// net names (`NET L LVS_POWER_NAME`). None is an undefined name.
+    #[test]
+    fn keywords_with_digits_and_report_files_are_not_names() {
+        let top = deck(&[(
+            "t14.cal",
+            "LAYER M1 1\nE = CONVEX EDGE M1 ANGLE1 == 90 ANGLE2 == 270\nD { DENSITY M1 < 0.2 WINDOW 100 PRINT dens_M1_D_1.log }\n\
+             A { NET AREA RATIO M1 > 250\n RDB AR_1.rep M1 }\nLAYER A1_18 2\nB { NET AREA RATIO M1 > 1\n NET AREA RATIO PRINT A1_18 M1_18.rpt }\n\
+             P = NET M1 LVS_POWER_NAME\nQ { M1 NOT NET VDD_A }\n",
+        )]);
+        let (_, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert!(probs.is_empty(), "{probs:?}");
+    }
+
+    /// Rule (from the decks and the tool's expansion of one): a property block `[ ... ]` starting on the line
+    /// after its statement belongs to it, in a rule body (`NET AREA RATIO ... > n` then `[ AREA(a) / AREA(b) ]`)
+    /// as at the top level (`X = DFM PROPERTY a` then `[ P = AREA(a) ]`).
+    #[test]
+    fn property_block_on_the_next_line_joins_its_statement() {
+        let top = deck(&[(
+            "t16.cal",
+            "LAYER PO 1
+LAYER GATE 2
+AR_1 {
+ NET AREA RATIO PO GATE > 250
+ [ AREA(PO) / AREA(GATE) ]
+ RDB AR_1.rep PO GATE
+}
+             X = DFM PROPERTY PO
+  [ P = AREA(PO) ]
+",
+        )]);
+        let (st, _, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert!(probs.is_empty(), "{probs:?}");
+        let Stmt::Rule { body, .. } = &st[2] else { panic!("{st:?}") };
+        assert_eq!(body.len(), 2, "{body:?}");
+        assert_eq!(body[0].last(), Some(&Tok::Sym("]".into())));
+        assert_eq!(st.len(), 4, "{st:?}");
+    }
+
     /// Rule: a closing brace on the last body line ends the rule; a name starting with a digit is a word.
     #[test]
     fn tokens_and_inline_close() {
-        let top = deck(&[("t4.cal", "R9 {\n  3PU_A NOT B }\nZ = C\n")]);
+        let top = deck(&[("t4.cal", "LAYER 3PU_A 1\nR9 {\n  3PU_A NOT B }\nZ = C\n")]);
         let (st, _, probs) = read_deck(&top, &env(&[])).unwrap();
         assert!(probs.is_empty(), "{probs:?}");
-        assert_eq!(st.len(), 2);
-        let Stmt::Rule { body, .. } = &st[0] else { panic!() };
+        assert_eq!(st.len(), 3);
+        let Stmt::Rule { body, .. } = &st[1] else { panic!() };
         assert_eq!(body[0], vec![Tok::Word("3PU_A".into()), Tok::Word("NOT".into()), Tok::Word("B".into())]);
     }
 }
