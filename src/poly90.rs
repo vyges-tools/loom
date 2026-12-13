@@ -416,7 +416,9 @@ impl Poly90Set {
         edges
     }
 
-    /// Trace the set's outlines: outer boundaries counter-clockwise, holes clockwise.
+    /// Trace the set's outlines: outer boundaries counter-clockwise, holes clockwise. Each starts at
+    /// the lowest of its leftmost corners, and they come sorted by that corner: callers number what
+    /// they place in this order, so it must not depend on the table's.
     fn outlines(&self) -> Vec<Outline> {
         use std::collections::HashMap;
         let edges = self.boundary_edges();
@@ -425,16 +427,19 @@ impl Poly90Set {
             out_by_start.entry(*a).or_default().push(*b);
         }
 
+        let mut starts: Vec<Point> = out_by_start.keys().copied().collect();
+        starts.sort_unstable();
+        let mut next_start = 0;
+
         let mut loops = Vec::new();
         let mut remaining: usize = edges.len();
 
         while remaining > 0 {
-            // Start anywhere an edge is still unused.
-            let start = *out_by_start
-                .iter()
-                .find(|(_, v)| !v.is_empty())
-                .expect("an unused edge exists while remaining > 0")
-                .0;
+            // The smallest point with an unused edge. Used points stay used, so never look back.
+            while out_by_start[&starts[next_start]].is_empty() {
+                next_start += 1;
+            }
+            let start = starts[next_start];
             let mut pts: Vec<Point> = Vec::new();
             let mut cur = start;
             let mut incoming: Option<(i32, i32)> = None;
@@ -668,6 +673,28 @@ mod tests {
         );
         assert_eq!(polys[0].holes[0].len(), 4);
         assert_eq!(signed_area2(&polys[0].holes[0]).abs(), 200);
+    }
+
+    #[test]
+    fn outlines_come_out_in_the_same_order_every_time() {
+        // Callers number cells in the order they walk these rings, so the order is output. Every
+        // ring starts at the lowest of its leftmost corners, and rings are sorted by that corner.
+        let body = set(&[(0, 0, 100, 100), (200, 0, 300, 50), (200, 60, 300, 100)]);
+        let cut = set(&[
+            (60, 60, 70, 70),
+            (10, 60, 20, 70),
+            (60, 10, 70, 20),
+            (10, 10, 20, 20),
+        ]);
+        let region = body.difference(&cut);
+        for _ in 0..50 {
+            let p = region.polygons();
+            let outer: Vec<Point> = p.iter().map(|p| p.outer[0]).collect();
+            assert_eq!(outer, [Point::new(0, 0), Point::new(200, 0), Point::new(200, 60)]);
+            let holes: Vec<Point> = p[0].holes.iter().map(|h| h[0]).collect();
+            let want = [(10, 10), (10, 60), (60, 10), (60, 60)].map(|(x, y)| Point::new(x, y));
+            assert_eq!(holes, want);
+        }
     }
 
     #[test]
