@@ -108,6 +108,9 @@ pub struct Arc {
     /// condition false, and one with no condition when a conditional arc between the same pins is
     /// true (the reference's `Sim::isDisabledCond`).
     pub when: String,
+    /// The condition an SDF file states for the arc, `[start, end]`: `sdf_cond` for both, each
+    /// replaced by `sdf_cond_start` / `sdf_cond_end`; empty when none. An IOPATH's is the start.
+    pub sdf_cond: [String; 2],
     /// The contamination delay, `[rise, fall]`: the group's `retaining_rise` / `retaining_fall`
     /// tables, `None` for an edge that states none. See [`Arc::gate_tables`].
     pub retain: [Option<Box<Retain>>; 2],
@@ -251,6 +254,9 @@ pub struct Constraint {
     /// memory states one check per mode and gives an unused mode a placeholder of hundreds of ns,
     /// so a timer that drops the condition reports that as a violation.
     pub when: String,
+    /// The condition an SDF file states for the check, `[start, end]` — on its data port and on its
+    /// clock port; see [`Arc::sdf_cond`].
+    pub sdf_cond: [String; 2],
     /// LVF for the check, `[rise, fall]`: `ocv_*_{rise,fall}_constraint`. Read and kept; a POCV
     /// timer matching the reference at the b6cfa691 pin or later applies it to the check margin
     /// (see [`Lvf`]; older pins never read it).
@@ -1107,6 +1113,13 @@ fn quoted_attr(body: &str, key: &str) -> Option<String> {
     }
 }
 
+/// A timing group's SDF conditions, `[start, end]` (`LibertyReader::readTimingWhen`): `sdf_cond`
+/// sets both, `sdf_cond_start` and `sdf_cond_end` each its own after it.
+fn sdf_conditions(own: &str) -> [String; 2] {
+    let both = quoted_attr(own, "sdf_cond").unwrap_or_default();
+    ["sdf_cond_start", "sdf_cond_end"].map(|k| quoted_attr(own, k).unwrap_or_else(|| both.clone()))
+}
+
 /// Where the `:` of simple attribute `key` is, the last one stated at this level.
 fn attr_colon(body: &str, key: &str) -> Option<usize> {
     let b = body.as_bytes();
@@ -1383,6 +1396,7 @@ fn parse_arc(timing_body: &str, own: &str, spans: &[GroupSpan], ctx: &Ctx) -> Ar
             read_lvf(timing_body, spans, ctx, Axes::SlewLoad, &n)
         }),
         when: quoted_attr(own, "when").unwrap_or_default(),
+        sdf_cond: sdf_conditions(own),
         retain: [None, None],
         no_edges: false,
     };
@@ -1466,6 +1480,7 @@ fn parse_constraint(timing_body: &str, spans: &[GroupSpan], ctx: &Ctx, own: &str
         clk_edge: if timing_type.ends_with("_falling") { ClkEdge::Fall } else { ClkEdge::Rise },
         related_pin: simple_attr(own, "related_pin").unwrap_or_default(),
         when: quoted_attr(own, "when").unwrap_or_default(),
+        sdf_cond: sdf_conditions(own),
         lvf: ["rise", "fall"].map(|rf| {
             let n = |m: &str| format!("ocv_{m}_{rf}_constraint");
             read_lvf(timing_body, spans, ctx, Axes::RelatedConstrained, &n)
@@ -4226,16 +4241,22 @@ mod when_tests {
             pin (D) {{ direction : input;
               timing () {{ related_pin : "CK"; timing_type : setup_rising; when : "W&R"; sdf_cond : "W == 1";
                 rise_constraint (scalar) {{ {t}; }} }}
-              timing () {{ related_pin : "CK"; timing_type : hold_rising; rise_constraint (scalar) {{ {t}; }} }} }}
+              timing () {{ related_pin : "CK"; timing_type : hold_rising; rise_constraint (scalar) {{ {t}; }} }}
+              timing () {{ related_pin : "CK"; timing_type : removal_rising; sdf_cond_end : "R"; sdf_cond : "W == 1"; rise_constraint (scalar) {{ {t}; }} }} }}
             pin (Q) {{ direction : output; function : "IQ";
               timing () {{ related_pin : "CK"; timing_type : rising_edge; when : "!W & \
-                R"; cell_rise (scalar) {{ {t}; }} cell_fall (scalar) {{ {t}; }} }} }} }} }}"#
+                R"; sdf_cond : "W == 0"; cell_rise (scalar) {{ {t}; }} cell_fall (scalar) {{ {t}; }} }} }} }} }}"#
         ))
         .unwrap();
         for l in [&lib, &crate::libcache::decode(&crate::libcache::encode(&lib)).unwrap()] {
             let c = l.cell("M").unwrap();
             assert_eq!(c.pins["D"].setup[0].when, "W&R");
             assert_eq!(c.pins["D"].hold[0].when, "", "no condition stated");
+            // `sdf_cond` states both ends; `sdf_cond_start` / `_end` replace their own, wherever written
+            assert_eq!(c.pins["D"].setup[0].sdf_cond, ["W == 1", "W == 1"]);
+            assert_eq!(c.pins["D"].hold[0].sdf_cond, ["", ""]);
+            assert_eq!(c.pins["D"].removal[0].sdf_cond, ["W == 1", "R"]);
+            assert_eq!(c.pins["Q"].arcs[0].sdf_cond, ["W == 0", "W == 0"]);
             let w = &c.pins["Q"].arcs[0].when;
             assert_eq!(w.split_whitespace().collect::<String>(), "!W&R", "the whole condition, not its first line");
         }

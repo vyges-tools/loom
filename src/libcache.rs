@@ -19,7 +19,8 @@ use crate::liberty::{Arc, Cell, ClkEdge, Constraint, Dir, Lib, LibGroups, Lvf, O
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8; 4] = b"VLCS"; // Vyges Liberty Cache — bump the trailing digit on any format change
+const MAGIC: &[u8; 4] = b"VLCT"; // Vyges Liberty Cache — bump the trailing digit on any format change
+                                 // VLCT: Arc and Constraint gained `sdf_cond`.
                                  // VLCS: Arc gained `retain`.
                                  // VLCQ: Pin gained `clock_gate_enable`, `clock_gate_test`.
                                  // VLCP: no layout change; a latch D->Q arc's sense is read as the
@@ -190,6 +191,7 @@ fn enc_constraint(w: &mut W, c: &Constraint) {
     });
     w.s(&c.related_pin);
     w.s(&c.when);
+    c.sdf_cond.iter().for_each(|s| w.s(s));
     for l in &c.lvf {
         enc_lvf(w, l);
     }
@@ -201,6 +203,7 @@ fn dec_constraint(r: &mut R) -> Option<Constraint> {
         clk_edge: if r.u8()? == 1 { ClkEdge::Fall } else { ClkEdge::Rise },
         related_pin: r.s()?,
         when: r.s()?,
+        sdf_cond: [r.s()?, r.s()?],
         lvf: [dec_lvf(r)?, dec_lvf(r)?],
     })
 }
@@ -262,6 +265,7 @@ fn enc_arc(w: &mut W, a: &Arc) {
     });
     w.s(&a.kind);
     w.s(&a.when);
+    a.sdf_cond.iter().for_each(|s| w.s(s));
     for l in a.lvf_cell.iter().chain(&a.lvf_transition) {
         enc_lvf(w, l);
     }
@@ -280,6 +284,7 @@ fn dec_arc(r: &mut R) -> Option<Arc> {
         related_bus_pins: String::new(),
         kind: String::new(),
         when: String::new(),
+        sdf_cond: Default::default(),
         retain: [None, None],
         sense: r.s()?,
         cell_rise: dec_table(r)?,
@@ -307,6 +312,7 @@ fn dec_arc(r: &mut R) -> Option<Arc> {
     };
     a.kind = r.s()?;
     a.when = r.s()?;
+    a.sdf_cond = [r.s()?, r.s()?];
     a.lvf_cell = [dec_lvf(r)?, dec_lvf(r)?];
     a.lvf_transition = [dec_lvf(r)?, dec_lvf(r)?];
     for e in &mut a.retain {
