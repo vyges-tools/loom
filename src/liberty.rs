@@ -103,6 +103,11 @@ pub struct Arc {
     pub lvf_cell: [Lvf; 2],
     /// LVF for the output transition, `[rise, fall]`: `ocv_*_{rise,fall}_transition`.
     pub lvf_transition: [Lvf; 2],
+    /// The group's `when` condition as written, empty when it states none: the state of the cell's
+    /// other pins the arc is timed in. A timer takes an arc out when the held pins make its
+    /// condition false, and one with no condition when a conditional arc between the same pins is
+    /// true (the reference's `Sim::isDisabledCond`).
+    pub when: String,
     /// While reading: no edge has a table, so the reference builds the arc set with no arc in it —
     /// its role still marks the ports (`makeTimingArcPortMaps`); the reader drops it after that.
     pub(crate) no_edges: bool,
@@ -209,6 +214,10 @@ pub struct Constraint {
     /// The pin the check is made against (`related_pin`), as written: a cell with two clock
     /// pins (a dual-port SRAM) checks each data pin against its own.
     pub related_pin: String,
+    /// The group's `when` condition as written, empty when it states none — see [`Arc::when`]. A
+    /// memory states one check per mode and gives an unused mode a placeholder of hundreds of ns,
+    /// so a timer that drops the condition reports that as a violation.
+    pub when: String,
     /// LVF for the check, `[rise, fall]`: `ocv_*_{rise,fall}_constraint`. Read and kept; a POCV
     /// timer matching the reference at the b6cfa691 pin or later applies it to the check margin
     /// (see [`Lvf`]; older pins never read it).
@@ -1051,6 +1060,23 @@ fn bool_attr_set(body: &str, key: &str) -> Option<bool> {
 }
 
 fn simple_attr(body: &str, key: &str) -> Option<String> {
+    attr_colon(body, key).map(|q| attr_value(body, q))
+}
+
+/// [`simple_attr`] for a value that may run over several lines: a quoted one ends at its closing
+/// quote, not at the line's end, and a line break or a continuation in it reads as a blank. A
+/// condition cut at the first line would be a different, wrong condition.
+fn quoted_attr(body: &str, key: &str) -> Option<String> {
+    let q = attr_colon(body, key)?;
+    let v = body[q + 1..].trim_start();
+    match v.strip_prefix('"').and_then(|v| v.split_once('"')) {
+        Some((v, _)) => Some(v.replace(['\\', '\n', '\r'], " ").trim().to_string()),
+        None => Some(attr_value(body, q)),
+    }
+}
+
+/// Where the `:` of simple attribute `key` is, the last one stated at this level.
+fn attr_colon(body: &str, key: &str) -> Option<usize> {
     let b = body.as_bytes();
     let k = key.as_bytes();
     let (mut i, mut depth, mut quoted) = (0usize, 0i32, false);
@@ -1076,7 +1102,7 @@ fn simple_attr(body: &str, key: &str) -> Option<String> {
                     q += 1;
                 }
                 if q < b.len() && b[q] == b':' {
-                    found = Some(attr_value(body, q));
+                    found = Some(q);
                 }
                 i = q;
                 continue;
@@ -1324,6 +1350,7 @@ fn parse_arc(timing_body: &str, own: &str, spans: &[GroupSpan], ctx: &Ctx) -> Ar
             let n = |m: &str| format!("ocv_{m}_{rf}_transition");
             read_lvf(timing_body, spans, ctx, Axes::SlewLoad, &n)
         }),
+        when: quoted_attr(own, "when").unwrap_or_default(),
         no_edges: false,
     };
     a.sigma_rise = a.lvf_cell[0].sigma_late.clone();
@@ -1394,6 +1421,7 @@ fn parse_constraint(timing_body: &str, spans: &[GroupSpan], ctx: &Ctx, own: &str
         fall: span_table(timing_body, spans, "fall_constraint", ctx, Axes::RelatedConstrained),
         clk_edge: if timing_type.ends_with("_falling") { ClkEdge::Fall } else { ClkEdge::Rise },
         related_pin: simple_attr(own, "related_pin").unwrap_or_default(),
+        when: quoted_attr(own, "when").unwrap_or_default(),
         lvf: ["rise", "fall"].map(|rf| {
             let n = |m: &str| format!("ocv_{m}_{rf}_constraint");
             read_lvf(timing_body, spans, ctx, Axes::RelatedConstrained, &n)
@@ -4099,6 +4127,40 @@ mod table_axis_tests {
 }
 
 /// Which timing groups are delay arcs, and which edges they drive — the reference's lists.
+#[cfg(test)]
+mod when_tests {
+    use super::*;
+
+    /// Rule (the reference's `readTimingWhen`): a timing group's `when` is kept with its arc or
+    /// check, one that runs over two lines included; a group without one has none. It survives the
+    /// on-disk cache.
+    #[test]
+    fn an_arc_and_a_check_keep_their_condition() {
+        let t = r#"values ("1")"#;
+        let lib = Lib::parse(&format!(
+            r#"library (l) {{ cell (M) {{ ff (IQ, IQN) {{ clocked_on : "CK"; next_state : "D"; }}
+            pin (CK) {{ direction : input; clock : true; }}
+            pin (W) {{ direction : input; }}
+            pin (R) {{ direction : input; }}
+            pin (D) {{ direction : input;
+              timing () {{ related_pin : "CK"; timing_type : setup_rising; when : "W&R"; sdf_cond : "W == 1";
+                rise_constraint (scalar) {{ {t}; }} }}
+              timing () {{ related_pin : "CK"; timing_type : hold_rising; rise_constraint (scalar) {{ {t}; }} }} }}
+            pin (Q) {{ direction : output; function : "IQ";
+              timing () {{ related_pin : "CK"; timing_type : rising_edge; when : "!W & \
+                R"; cell_rise (scalar) {{ {t}; }} cell_fall (scalar) {{ {t}; }} }} }} }} }}"#
+        ))
+        .unwrap();
+        for l in [&lib, &crate::libcache::decode(&crate::libcache::encode(&lib)).unwrap()] {
+            let c = l.cell("M").unwrap();
+            assert_eq!(c.pins["D"].setup[0].when, "W&R");
+            assert_eq!(c.pins["D"].hold[0].when, "", "no condition stated");
+            let w = &c.pins["Q"].arcs[0].when;
+            assert_eq!(w.split_whitespace().collect::<String>(), "!W&R", "the whole condition, not its first line");
+        }
+    }
+}
+
 #[cfg(test)]
 mod timing_type_tests {
     use super::*;
