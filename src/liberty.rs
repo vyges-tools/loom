@@ -108,12 +108,45 @@ pub struct Arc {
     /// condition false, and one with no condition when a conditional arc between the same pins is
     /// true (the reference's `Sim::isDisabledCond`).
     pub when: String,
+    /// The contamination delay, `[rise, fall]`: the group's `retaining_rise` / `retaining_fall`
+    /// tables, `None` for an edge that states none. See [`Arc::gate_tables`].
+    pub retain: [Option<Box<Retain>>; 2],
     /// While reading: no edge has a table, so the reference builds the arc set with no arc in it —
     /// its role still marks the ports (`makeTimingArcPortMaps`); the reader drops it after that.
     pub(crate) no_edges: bool,
 }
 
+/// One output edge's contamination (earliest change) tables — the reference's `retainModel`.
+#[derive(Debug, Clone)]
+pub struct Retain {
+    /// `retaining_rise` / `retaining_fall`.
+    pub delay: Table,
+    /// `retain_rise_slew` / `retain_fall_slew`, or the arc's own transition table where the group
+    /// states none.
+    pub slew: Table,
+    /// `ocv_*_retaining_rise` / `_fall`.
+    pub lvf: Lvf,
+}
+
 impl Arc {
+    /// The delay and transition tables this arc's output edge is timed with, and the delay's LVF —
+    /// the reference's `TimingArc::model`: the retaining tables in the min (early) analysis when the
+    /// group states them, the arc's own otherwise.
+    pub fn gate_tables(&self, to_rise: bool, late: bool) -> (&Table, &Table, &Lvf) {
+        let e = usize::from(!to_rise);
+        match &self.retain[e] {
+            Some(r) if !late => (&r.delay, &r.slew, &r.lvf),
+            _ if to_rise => (&self.cell_rise, &self.rise_transition, &self.lvf_cell[e]),
+            _ => (&self.cell_fall, &self.fall_transition, &self.lvf_cell[e]),
+        }
+    }
+
+    /// Whether [`Arc::gate_tables`] answers with the retaining tables. They have no current
+    /// waveforms: an arc with CCS data is timed from them as any table model is.
+    pub fn retained(&self, to_rise: bool, late: bool) -> bool {
+        !late && self.retain[usize::from(!to_rise)].is_some()
+    }
+
     /// Does an input edge (`from_rise`) launch the output edge (`to_rise`) through this arc — the
     /// reference's timing arcs (`LibertyBuilder`), which pair edges by the arc's KIND as well as its
     /// sense. A caller times `to_rise` only where [`OutEdges::drives`] it.
@@ -389,8 +422,7 @@ pub struct Pin {
     pub removal: Vec<Constraint>,
     pub arcs: Vec<Arc>, // delay arcs (e.g. CK->Q on a flop output)
     /// What the reader does not model on this pin, as written, once each: CHECK `timing_type`s
-    /// (`non_seq_setup_rising`, `skew_*`, `min_pulse_width`, `minimum_period`) and an arc's
-    /// `retaining_rise` / `retaining_fall` contamination tables. Not applied — kept so a timer can
+    /// (`non_seq_setup_rising`, `skew_*`, `min_pulse_width`, `minimum_period`). Not applied — kept so a timer can
     /// SAY what the reference does that it left out, rather than drop it in silence.
     pub unmodelled_checks: Vec<String>,
     /// `three_state` (the DISABLE expression), for `derive_senses`.
@@ -1351,8 +1383,20 @@ fn parse_arc(timing_body: &str, own: &str, spans: &[GroupSpan], ctx: &Ctx) -> Ar
             read_lvf(timing_body, spans, ctx, Axes::SlewLoad, &n)
         }),
         when: quoted_attr(own, "when").unwrap_or_default(),
+        retain: [None, None],
         no_edges: false,
     };
+    // `makeRetainTableModels`: made by the delay table; a slew table alone makes none
+    for (e, rf) in ["rise", "fall"].into_iter().enumerate() {
+        let delay = tbl(&format!("retaining_{rf}"));
+        if delay.values.is_empty() {
+            continue;
+        }
+        let own = if e == 0 { &a.rise_transition } else { &a.fall_transition };
+        let slew = Some(tbl(&format!("retain_{rf}_slew"))).filter(|t| !t.values.is_empty()).unwrap_or_else(|| own.clone());
+        let n = |m: &str| format!("ocv_{m}_retaining_{rf}");
+        a.retain[e] = Some(Box::new(Retain { delay, slew, lvf: read_lvf(timing_body, spans, ctx, Axes::SlewLoad, &n) }));
+    }
     a.sigma_rise = a.lvf_cell[0].sigma_late.clone();
     a.sigma_fall = a.lvf_cell[1].sigma_late.clone();
     // an edge has an arc only with a table for it — its delay or its transition (`makeTableModels`
@@ -1529,13 +1573,6 @@ fn parse_pin(name: String, body: &str, ctx: &Ctx) -> Pin {
                     check_from.push(String::new());
                 }
                 check_from.extend(names);
-            }
-        }
-        // `retaining_rise/_fall` (+ `retain_*_slew`): the arc's contamination delay, which the
-        // reference times the MIN analysis with. Not read; named, so a timer can say so.
-        for (kw, _, _) in top_groups(tbody) {
-            if (kw == "retaining_rise" || kw == "retaining_fall") && !unmodelled_checks.contains(&kw) {
-                unmodelled_checks.push(kw);
             }
         }
         match simple_attr(&town, "timing_type").as_deref() {
@@ -2895,7 +2932,11 @@ impl Lib {
                     for tb in [&mut a.cell_rise, &mut a.cell_fall, &mut a.rise_transition, &mut a.fall_transition, &mut a.sigma_rise, &mut a.sigma_fall] {
                         table(tb, t, c, t);
                     }
-                    for l in a.lvf_cell.iter_mut().chain(a.lvf_transition.iter_mut()) {
+                    for r in a.retain.iter_mut().flatten() {
+                        table(&mut r.delay, t, c, t);
+                        table(&mut r.slew, t, c, t);
+                    }
+                    for l in a.lvf_cell.iter_mut().chain(a.lvf_transition.iter_mut()).chain(a.retain.iter_mut().flatten().map(|r| &mut r.lvf)) {
                         for tb in [&mut l.sigma_early, &mut l.sigma_late, &mut l.std_dev, &mut l.mean_shift] {
                             table(tb, t, c, t);
                         }
@@ -3310,7 +3351,7 @@ mod unmodelled_check_tests {
       retaining_rise (s) { values ("1.0"); } retaining_fall (s) { values ("1.2"); } } } } }"#,
         )
         .unwrap();
-        assert_eq!(r.cell("B").unwrap().pins["Y"].unmodelled_checks, ["retaining_rise", "retaining_fall"]);
+        assert!(r.cell("B").unwrap().pins["Y"].unmodelled_checks.is_empty(), "modelled: Arc::retain");
         let back = crate::libcache::decode(&crate::libcache::encode(&lib)).unwrap();
         assert_eq!(back.cell("CKMUX").unwrap().pins["CLKSEL"].unmodelled_checks, p.unmodelled_checks);
     }
@@ -4124,6 +4165,46 @@ mod table_axis_tests {
         assert_eq!(t.lookup(0.5, 15.0), 1.5);
         assert_eq!(t.lookup(9.0, 20.0), 2.0, "slew does not matter");
     }
+}
+
+/// Rule (`LibertyReader::makeRetainTableModels`, `TimingArc::model`): a `retaining_*` delay table
+/// makes the edge's contamination model, its slew `retain_*_slew`, else the arc's own transition;
+/// a slew table alone makes none. The early analysis reads it, the late never. It survives the
+/// on-disk cache and takes a change of units as the arc's own tables do.
+#[cfg(test)]
+#[test]
+fn an_arc_keeps_its_retaining_tables() {
+    let v = |k: &str, x: &str| format!(r#"{k} (scalar) {{ values ("{x}"); }} "#);
+    let own = v("cell_rise", "4") + &v("cell_fall", "5") + &v("rise_transition", "0.4") + &v("fall_transition", "0.5");
+    let lib = |extra: &str| {
+        Lib::parse(&format!(
+            r#"library (r) {{ time_unit : "1ns"; cell (B) {{ pin (A) {{ direction : input; }}
+            pin (Y) {{ direction : output; function : "A"; timing () {{ related_pin : "A"; {own} {extra} }} }} }} }}"#
+        ))
+        .unwrap()
+    };
+    // (delay, slew) of an edge in one analysis
+    let at = |l: &Lib, rise: bool, late: bool| {
+        let a = &l.cell("B").unwrap().pins["Y"].arcs[0];
+        let (d, s, _) = a.gate_tables(rise, late);
+        (d.lookup(0.0, 0.0) as f32, s.lookup(0.0, 0.0) as f32)
+    };
+    let l = lib(&(v("retaining_rise", "1") + &v("retain_rise_slew", "0.1") + &v("retaining_fall", "2") + &v("ocv_sigma_retaining_rise", "0.25")));
+    let cached = crate::libcache::decode(&crate::libcache::encode(&l)).unwrap();
+    for l in [&l, &cached] {
+        assert_eq!([at(l, true, false), at(l, false, false)], [(1.0, 0.1), (2.0, 0.5)], "early");
+        assert_eq!([at(l, true, true), at(l, false, true)], [(4.0, 0.4), (5.0, 0.5)], "late");
+        let a = &l.cell("B").unwrap().pins["Y"].arcs[0];
+        assert!(a.retained(true, false) && a.retained(false, false) && !a.retained(true, true));
+        assert_eq!(a.gate_tables(true, false).2.delay_sigma(false).lookup(0.0, 0.0), 0.25);
+    }
+    let mut ps = l.clone();
+    ps.rescale_to(LibUnits { time_s: 1e-12, ..l.units });
+    assert!((at(&ps, true, false).0 - 1000.0).abs() < 1e-2 && (at(&ps, true, false).1 - 100.0).abs() < 1e-2);
+    let sigma = ps.cell("B").unwrap().pins["Y"].arcs[0].gate_tables(true, false).2.delay_sigma(false).lookup(0.0, 0.0);
+    assert!((sigma - 250.0).abs() < 1e-3);
+    let slew_only = lib(&v("retain_rise_slew", "0.1"));
+    assert_eq!(at(&slew_only, true, false), (4.0, 0.4));
 }
 
 /// Which timing groups are delay arcs, and which edges they drive — the reference's lists.

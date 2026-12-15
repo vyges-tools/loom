@@ -15,12 +15,12 @@
 //! in-process cache) mean a changed library is a different entry — never a stale read.
 
 use crate::ccs::{CcsArc, CcsWaveform};
-use crate::liberty::{Arc, Cell, ClkEdge, Constraint, Dir, Lib, LibGroups, Lvf, OutEdges, Pin, PinCaps, RecvCap, Table};
+use crate::liberty::{Arc, Cell, ClkEdge, Constraint, Dir, Lib, LibGroups, Lvf, OutEdges, Pin, PinCaps, RecvCap, Retain, Table};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8; 4] = b"VLCR"; // Vyges Liberty Cache — bump the trailing digit on any format change
-                                 // VLCR: Arc and Constraint gained `when`.
+const MAGIC: &[u8; 4] = b"VLCS"; // Vyges Liberty Cache — bump the trailing digit on any format change
+                                 // VLCS: Arc gained `retain`.
                                  // VLCQ: Pin gained `clock_gate_enable`, `clock_gate_test`.
                                  // VLCP: no layout change; a latch D->Q arc's sense is read as the
                                  //       f11b4276 reference reads it (declared, else data_in by IQ/IQN),
@@ -265,6 +265,14 @@ fn enc_arc(w: &mut W, a: &Arc) {
     for l in a.lvf_cell.iter().chain(&a.lvf_transition) {
         enc_lvf(w, l);
     }
+    for r in &a.retain {
+        w.u8(r.is_some() as u8);
+        if let Some(r) = r {
+            enc_table(w, &r.delay);
+            enc_table(w, &r.slew);
+            enc_lvf(w, &r.lvf);
+        }
+    }
 }
 fn dec_arc(r: &mut R) -> Option<Arc> {
     let mut a = Arc {
@@ -272,6 +280,7 @@ fn dec_arc(r: &mut R) -> Option<Arc> {
         related_bus_pins: String::new(),
         kind: String::new(),
         when: String::new(),
+        retain: [None, None],
         sense: r.s()?,
         cell_rise: dec_table(r)?,
         cell_fall: dec_table(r)?,
@@ -300,6 +309,11 @@ fn dec_arc(r: &mut R) -> Option<Arc> {
     a.when = r.s()?;
     a.lvf_cell = [dec_lvf(r)?, dec_lvf(r)?];
     a.lvf_transition = [dec_lvf(r)?, dec_lvf(r)?];
+    for e in &mut a.retain {
+        if r.u8()? != 0 {
+            *e = Some(Box::new(Retain { delay: dec_table(r)?, slew: dec_table(r)?, lvf: dec_lvf(r)? }));
+        }
+    }
     Some(a)
 }
 
