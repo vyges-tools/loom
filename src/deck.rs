@@ -58,7 +58,8 @@ pub struct Unsettled {
     pub script_problems: Vec<String>,
     /// The same, for a command run while the rule text it wrote, on both sides of the call, was in a part
     /// the options leave out (`#IFDEF` false): what the command would have given cannot reach a rule in this
-    /// run, so it is not a deck problem here. Counted and shown, not hidden.
+    /// run, so it is not a deck problem here. Each is the problem text, then the directive that leaves the
+    /// part out (`(left out by #IFDEF NAME)`), so a reader of the log can judge it; shown, not hidden.
     pub inactive_script_problems: Vec<String>,
 }
 
@@ -212,8 +213,8 @@ impl Pre<'_> {
             let blank: Vec<bool> = lines.iter().map(|l| l.text.trim().is_empty()).collect();
             self.lines(&name, lines.into_iter().map(|l| (l.file, l.no, l.text)), top, Some(&mut trace))?;
             for (k, p) in problems {
-                if switched_off(&trace, &blank, k) {
-                    self.un.inactive_script_problems.push(p);
+                if let Some(cause) = switched_off(&trace, &blank, k) {
+                    self.un.inactive_script_problems.push(format!("{p} (left out by {cause})"));
                 } else {
                     self.un.script_problems.push(p);
                 }
@@ -224,17 +225,22 @@ impl Pre<'_> {
     }
 
     /// The directive and include pass over one file's lines (a script's lines: the rule text it wrote).
-    /// `trace`, for a script's lines: whether the text is active before each line (entry `k` is the state
-    /// after line `k - 1`), then the state at the end, so a problem the script reported after `k` lines can be
-    /// placed in the rule text.
+    /// `trace`, for a script's lines: before each line (entry `k` is the state after line `k - 1`), then at
+    /// the end, `None` where the text is active, else the directive that leaves it out (the outermost false
+    /// one), so a problem the script reported after `k` lines can be placed in the rule text.
     fn lines(&mut self, name: &str, raw: impl Iterator<Item = (String, usize, String)>, top: bool,
-             mut trace: Option<&mut Vec<bool>>) -> std::io::Result<()> {
+             mut trace: Option<&mut Vec<Option<String>>>) -> std::io::Result<()> {
         // (parent active, this branch taken)
         let mut stack: Vec<(bool, bool)> = Vec::new();
+        // beside it: the directive as written, and whether this branch's own condition holds
+        let mut conds: Vec<(String, bool)> = Vec::new();
+        let cause = |act: bool, conds: &[(String, bool)]| {
+            (!act).then(|| conds.iter().find(|c| !c.1).map_or_else(|| "a directive".to_string(), |c| c.0.clone()))
+        };
         let (mut act, mut depth, mut in_block, mut crypt) = (true, 0i64, false, false);
         for (file, no, raw) in raw {
             if let Some(t) = trace.as_deref_mut() {
-                t.push(act);
+                t.push(cause(act, &conds));
             }
             // an encrypted block: skipped whole, to its #ENDCRYPT (its payload may hold anything, comment marks
             // included)
@@ -255,6 +261,7 @@ impl Pre<'_> {
                     "IFDEF" | "IFNDEF" => {
                         let v = truth(arg, self.env, &self.defs, &mut self.un) == (d == "IFDEF");
                         stack.push((act, v));
+                        conds.push((format!("#{d} {}", arg.trim()), v));
                         act = act && v;
                         continue;
                     }
@@ -263,12 +270,16 @@ impl Pre<'_> {
                             let (par, taken) = *top;
                             *top = (par, true);
                             act = par && !taken;
+                            if let Some(c) = conds.last_mut() {
+                                *c = (format!("#ELSE of {}", c.0), !taken);
+                            }
                         }
                         continue;
                     }
                     "ENDIF" => {
                         if let Some((par, _)) = stack.pop() {
                             act = par;
+                            conds.pop();
                         }
                         continue;
                     }
@@ -322,7 +333,7 @@ impl Pre<'_> {
             self.out.push(Line { file, no, text: line.trim_end().to_string() });
         }
         if let Some(t) = trace {
-            t.push(act);
+            t.push(cause(act, &conds));
         }
         if !stack.is_empty() {
             self.un.unclosed.push(format!("{name}: {} open", stack.len()));
@@ -353,13 +364,15 @@ fn run_script_placed(path: &Path, env: &HashMap<String, String>) -> std::io::Res
     run_script_with(&tclsh, path, env)
 }
 
-/// A script problem reported after `k` rule-text lines is in a switched-off part when the text is inactive
+/// The directive that leaves a script problem out, if any: a script problem reported after `k` rule-text
+/// lines is in a switched-off part when the text is inactive
 /// where it was reported (after line `k - 1`) and stays so through the next non-blank line the script wrote
 /// (which carries the command's result, e.g. a `SETLAYER` line). Both, not one: a result kept in a variable
 /// past an `#ENDIF` reaches the active side. Blank lines (a `VERBATIM` block's own line breaks) are skipped.
-fn switched_off(trace: &[bool], blank: &[bool], k: usize) -> bool {
+fn switched_off(trace: &[Option<String>], blank: &[bool], k: usize) -> Option<String> {
     let next = (k..blank.len()).find(|&j| !blank[j]);
-    trace.get(k) == Some(&false) && next.is_none_or(|j| trace.get(j + 1).is_none_or(|a| !a))
+    let here = trace.get(k)?.clone()?;
+    next.is_none_or(|j| trace.get(j + 1).is_none_or(|a| a.is_some())).then_some(here)
 }
 
 fn run_script_with(tclsh: &str, path: &Path, env: &HashMap<String, String>) -> std::io::Result<(Vec<Line>, Vec<Placed>)> {
@@ -1278,6 +1291,7 @@ mod tests {
         let (_, un, probs) = read_deck(&top, &env(&[])).unwrap();
         assert_eq!(un.inactive_script_problems.len(), 2, "the package and its command: {:?}", un.inactive_script_problems);
         assert!(un.inactive_script_problems[0].starts_with("t16.cal:7 ") && un.inactive_script_problems[0].contains("`ToolPkg`"));
+        assert!(un.inactive_script_problems.iter().all(|p| p.ends_with("(left out by #IFDEF $MEASURE_ON)")), "{:?}", un.inactive_script_problems);
         assert!(un.inactive_script_problems[1].starts_with("t16.cal:8 ") && un.inactive_script_problems[1].contains("`tool::measure`"));
         assert_eq!(probs.len(), 1, "only the command outside the switched-off part: {probs:?}");
         assert!(probs[0].starts_with("t16.cal:12 ") && probs[0].contains("`VENDOR_THING`"), "{probs:?}");
@@ -1293,6 +1307,14 @@ mod tests {
         let (_, un, probs) = read_deck(&top, &env(&[])).unwrap();
         assert!(un.inactive_script_problems.is_empty(), "{:?}", un.inactive_script_problems);
         assert!(probs.len() == 1 && probs[0].starts_with("t16c.cal:6 ") && probs[0].contains("`tool::width`"), "{probs:?}");
+        // the #ELSE branch of a true option is the part left out, and the message says so
+        let other = "#! tvf\nnamespace import tvf::*\nVERBATIM {\n#IFDEF $MEASURE_ON\nLAYER M1 1\n#ELSE\n}\n\
+                     package require ToolPkg\nVERBATIM {\nLAYER M1 2\n#ENDIF\n}\n";
+        let top = deck(&[("t16d.cal", other)]);
+        let (_, un, probs) = read_deck(&top, &env(&[("MEASURE_ON", "1")])).unwrap();
+        assert!(probs.is_empty(), "{probs:?}");
+        assert_eq!(un.inactive_script_problems.len(), 1, "{:?}", un.inactive_script_problems);
+        assert!(un.inactive_script_problems[0].ends_with("(left out by #ELSE of #IFDEF $MEASURE_ON)"), "{:?}", un.inactive_script_problems);
     }
 
     /// Rule: without a Tcl interpreter a script deck is refused with an error that says so; it is never
