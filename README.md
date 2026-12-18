@@ -132,6 +132,7 @@ built `abi3-py39`) is a thin, additive layer over it — see [`python/README.md`
 | `sdc_clock_relations` | `set_clock_groups` that cut what they do not mean to: generated clocks left out of their master's groups, related clocks declared asynchronous |
 | `sdc_diff` | two constraint sets compared by meaning: each change, and whether it loosens or tightens what is timed |
 | `sdc_waivers` | waivers for constraint findings: a Tcl file of `waive_finding` commands with stable ids, applied to findings, exported by template |
+| `waiver_rules` | what every waiver form obeys (reason, expiry, stale, duplicate, malformed), one waiver record, one per-waiver report; each tool keeps its own Tcl command |
 | `sdc_query` | object queries (`-filter`, `-of_objects`) evaluated against a loaded design |
 | `spef` | parasitic RC |
 | `design` | the in-memory `Design` DB + cross-step state |

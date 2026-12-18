@@ -65,6 +65,9 @@ pub mod sdc_path_fate;
 /// Waivers for constraint findings, as a Tcl file of `waive_finding` commands: stable finding
 /// ids, a template writer, the reader, and applying them (waived, active, stale).
 pub mod sdc_waivers;
+/// The waiver rules every waiver form obeys (reason, expiry, stale, duplicate, malformed), the
+/// one waiver record each tool's reader produces, and the one report each tool gives.
+pub mod waiver_rules;
 /// An RTL constraint file's objects resolved against the elaborated names, and carried to an
 /// implementation netlist through a proved register map.
 pub mod sdc_rtl_map;

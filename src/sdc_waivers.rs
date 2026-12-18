@@ -22,11 +22,18 @@
 //!   a waiver that matches nothing (`waiver-stale`), one with no reason (`waiver-no-reason`, and
 //!   it waives nothing), one past its `-expires` date (`waiver-expired`, same), the same id twice
 //!   (`waiver-duplicate`), and a command the reader does not accept (`waiver-malformed`).
+//! - The rules (reason, expiry, stale, duplicate, malformed, dates that are days of the
+//!   calendar), the word splitting, and the per-waiver report are the ones every waiver form
+//!   shares: [`crate::waiver_rules`]. Each waiver is also a [`waiver_rules::Record`], and
+//!   [`Applied::report`] is the same report every tool gives.
 //! - The approval of a waiver (who decided, when, in which review) is recorded outside this file
 //!   by whoever runs the review; nothing here depends on it.
 
-use crate::sdc::logical_lines;
 use crate::sdc_lint::{Finding, LintReport, Severity};
+use crate::waiver_rules::{self, list, word, Ledger, Malformed, Note, Record, Row, Scope};
+#[cfg(test)]
+use crate::waiver_rules::{civil, is_date};
+pub use crate::waiver_rules::utc_today;
 
 /// One `waive_finding` command.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -47,7 +54,7 @@ pub struct Waiver {
 #[derive(Debug, Clone, Default)]
 pub struct WaiverFile {
     pub waivers: Vec<Waiver>,
-    pub malformed: Vec<String>,
+    pub malformed: Vec<Malformed>,
 }
 
 /// The findings after the waivers: those still active (with the waiver findings added), and
@@ -56,6 +63,9 @@ pub struct WaiverFile {
 pub struct Applied {
     pub active: LintReport,
     pub waived: Vec<(Finding, Waiver)>,
+    /// Per waiver command, its status: the report every tool gives the same way
+    /// ([`waiver_rules::Row`]).
+    pub report: Vec<Row>,
 }
 
 /// FNV-1a, 64 bits: a fixed, documented hash, so an id is the same on every machine and in every
@@ -131,183 +141,81 @@ pub fn write_template(r: &LintReport, header: &str) -> String {
     t
 }
 
-/// One command's words, by Tcl's rules: a braced word runs to its matching brace (a
-/// backslash-escaped brace does not count) and keeps its text as written; a quoted word runs to
-/// the next unescaped quote; any other word runs to a blank. Brackets are not run: they are text.
-fn words(cmd: &str) -> Vec<String> {
-    let cs: Vec<char> = cmd.chars().collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < cs.len() {
-        if cs[i].is_whitespace() {
-            i += 1;
-            continue;
-        }
-        let mut w = String::new();
-        match cs[i] {
-            '{' => {
-                let mut depth = 1;
-                i += 1;
-                while i < cs.len() {
-                    match cs[i] {
-                        '\\' if i + 1 < cs.len() => {
-                            w.push(cs[i]);
-                            w.push(cs[i + 1]);
-                            i += 2;
-                            continue;
-                        }
-                        '{' => depth += 1,
-                        '}' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    w.push(cs[i]);
-                    i += 1;
-                }
-                i += 1;
-            }
-            '"' => {
-                i += 1;
-                while i < cs.len() && cs[i] != '"' {
-                    if cs[i] == '\\' && i + 1 < cs.len() {
-                        w.push(cs[i]);
-                        i += 1;
-                    }
-                    w.push(cs[i]);
-                    i += 1;
-                }
-                i += 1;
-            }
-            _ => {
-                while i < cs.len() && !cs[i].is_whitespace() {
-                    w.push(cs[i]);
-                    i += 1;
-                }
-            }
-        }
-        out.push(w);
-    }
-    out
-}
-
-/// Undo the escapes [`brace`] writes.
-fn word(t: &str) -> String {
-    let mut out = String::new();
-    let mut cs = t.chars().peekable();
-    while let Some(c) = cs.next() {
-        match (c, cs.peek()) {
-            ('\\', Some('{' | '}' | '\\')) => out.extend(cs.next()),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-/// The elements of a Tcl list, each as [`words`] reads it.
-fn list(t: &str) -> Vec<String> {
-    words(t).iter().map(|x| word(x)).collect()
-}
-
 /// Read a waiver file. A command that is not a valid `waive_finding` is listed in
 /// [`WaiverFile::malformed`] and the rest are still read.
 #[must_use]
 pub fn parse(text: &str) -> WaiverFile {
-    let mut out = WaiverFile::default();
-    for (k, cmd) in logical_lines(text).iter().enumerate() {
-        let index = k + 1;
-        let toks = words(cmd);
-        let Some(head) = toks.first() else { continue };
-        if head != "waive_finding" {
-            out.malformed.push(format!("command {index}: `{head}` is not `waive_finding`"));
-            continue;
-        }
-        let mut w = Waiver { index, ..Waiver::default() };
-        let mut bad = None;
-        let mut i = 1;
-        while i < toks.len() {
-            let Some(v) = toks.get(i + 1) else {
-                bad = Some(format!("`{}` has no value", toks[i]));
-                break;
-            };
-            match toks[i].as_str() {
+    let opts = ["-id", "-code", "-objects", "-reason", "-owner", "-expires"];
+    let (cmds, other) = waiver_rules::read_commands(text, "waive_finding", &opts);
+    let mut out = WaiverFile { malformed: other, ..WaiverFile::default() };
+    for c in cmds {
+        let mut w = Waiver { index: c.index, ..Waiver::default() };
+        for (k, v) in &c.options {
+            match k.as_str() {
                 "-id" => w.id = word(v),
                 "-code" => w.code = word(v),
                 "-objects" => w.objects = list(v),
                 "-reason" => w.reason = word(v),
                 "-owner" => w.owner = Some(word(v)),
-                "-expires" => w.expires = Some(word(v)),
-                other => {
-                    bad = Some(format!("`{other}` is not an option of `waive_finding`"));
-                    break;
-                }
-            }
-            i += 2;
-        }
-        if bad.is_none() && w.id.is_empty() {
-            bad = Some("no `-id`".into());
-        }
-        if bad.is_none() {
-            if let Some(e) = w.expires.as_deref().filter(|e| !is_date(e)) {
-                bad = Some(format!("`-expires {e}` is not a YYYY-MM-DD date"));
+                _ => w.expires = Some(word(v)),
             }
         }
-        match bad {
-            Some(why) => out.malformed.push(format!("command {index} ({}): {why}", if w.id.is_empty() { "no id" } else { &w.id })),
-            None => out.waivers.push(w),
+        match c.bad.map_or_else(|| w.record().check(), Err) {
+            Err(why) => out.malformed.push(Malformed { index: c.index, id: Some(w.id), why }),
+            Ok(()) => out.waivers.push(w),
         }
     }
+    // in file order, whichever way each command was malformed
+    out.malformed.sort_by_key(|m| m.index);
     out
 }
 
-fn is_date(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() == 10 && b[4] == b'-' && b[7] == b'-' && b.iter().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+impl Waiver {
+    /// The waiver as the record every waiver form produces ([`waiver_rules::Record`]).
+    #[must_use]
+    pub fn record(&self) -> Record {
+        Record {
+            id: self.id.clone(),
+            scope: Scope::Sdc {
+                finding_id: self.id.clone(),
+                code: self.code.clone(),
+                objects: self.objects.clone(),
+            },
+            reason: self.reason.clone(),
+            owner: self.owner.clone(),
+            approved_by: None,
+            approved_on: None,
+            expires: self.expires.clone(),
+            source: String::new(),
+            index: self.index,
+        }
+    }
 }
 
 /// Apply `file` to `r` on day `today` (`YYYY-MM-DD`, UTC). A waiver applies when its id is a
 /// finding's id, it has a reason, and `today` is not after its `-expires` date.
 #[must_use]
 pub fn apply(r: &LintReport, file: &WaiverFile, today: &str) -> Applied {
-    let mut extra: Vec<Finding> = Vec::new();
-    let warn = |code: &'static str, message: String| Finding { severity: Severity::Warning, code, message };
-    for m in &file.malformed {
-        extra.push(warn("waiver-malformed", format!("waiver file {m}; it waives nothing")));
-    }
+    let warn = |n: Note| Finding {
+        severity: Severity::Warning,
+        code: n.code,
+        message: n.message,
+    };
+    let records: Vec<Record> = file.waivers.iter().map(Waiver::record).collect();
     // the first waiver of an id is the one used; a later one is reported
-    let mut usable: Vec<&Waiver> = Vec::new();
-    for w in &file.waivers {
-        if usable.iter().any(|u| u.id == w.id) {
-            extra.push(warn("waiver-duplicate", format!("waiver `{}` (command {}) repeats an earlier waiver of the same id; only the first is used", w.id, w.index)));
-        } else {
-            usable.push(w);
-        }
-    }
-    let ids: Vec<String> = r.findings.iter().map(finding_id).collect();
+    let mut ledger = Ledger::new(&records, file.malformed.clone(), "sdc", "", today);
     let mut out = Applied::default();
-    for (f, id) in r.findings.iter().zip(&ids) {
-        match usable.iter().find(|w| w.id == *id) {
-            Some(w) if w.reason.trim().is_empty() => {
-                extra.push(warn("waiver-no-reason", format!("waiver `{}` has no -reason, so it waives nothing", w.id)));
-                out.active.findings.push(f.clone());
+    for f in &r.findings {
+        let id = finding_id(f);
+        match (0..ledger.usable.len()).find(|&k| ledger.record(k).id == id) {
+            Some(k) if ledger.hit(k) => {
+                out.waived.push((f.clone(), file.waivers[ledger.usable[k]].clone()));
             }
-            Some(w) if w.expires.as_deref().is_some_and(|e| today > e) => {
-                extra.push(warn("waiver-expired", format!("waiver `{}` expired on {}, so it waives nothing", w.id, w.expires.as_deref().unwrap_or(""))));
-                out.active.findings.push(f.clone());
-            }
-            Some(w) => out.waived.push((f.clone(), (*w).clone())),
-            None => out.active.findings.push(f.clone()),
+            _ => out.active.findings.push(f.clone()),
         }
     }
-    for w in &usable {
-        if !ids.contains(&w.id) {
-            extra.push(warn("waiver-stale", format!("waiver `{}` (command {}) matches no finding: what it waived was fixed or has changed", w.id, w.index)));
-        }
-    }
-    out.active.findings.extend(extra);
+    out.active.findings.extend(ledger.notes("finding").into_iter().map(warn));
+    out.report = ledger.report();
     out.active.findings.sort_by(|a, b| (a.severity as u8, a.code).cmp(&(b.severity as u8, b.code)));
     out
 }
@@ -488,28 +396,6 @@ pub fn export(file: &WaiverFile, t: &ExportTemplate, header: &str) -> Exported {
         out.text += "\n";
     }
     out
-}
-
-/// Today's date in UTC, `YYYY-MM-DD`: what `-expires` is compared with.
-#[must_use]
-pub fn utc_today() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    civil(i64::try_from(secs / 86_400).unwrap_or(0))
-}
-
-/// The civil date of a day count since 1970-01-01 (the proleptic Gregorian calendar's
-/// days-to-civil conversion).
-fn civil(days: i64) -> String {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02}")
 }
 
 #[cfg(test)]
@@ -712,6 +598,34 @@ mod tests {
         let back = parse(&e.text);
         assert!(back.malformed.is_empty(), "{:?}\n{}", back.malformed, e.text);
         assert_eq!(back.waivers[0].reason, "a } b", "{}", e.text);
+    }
+
+    /// Rule: applying gives, beside the findings, the per-waiver report every tool gives: one row
+    /// per command, scope `sdc`, applied with the findings it waived, stale, or malformed.
+    #[test]
+    fn applying_gives_the_shared_per_waiver_report() {
+        let r = report(SDC);
+        let mut t = accepted(&r);
+        t += "waive_finding -id exception-shadowed:000000000000 -reason {gone}\nwaive_finding -reason {x}\n";
+        let a = apply(&r, &parse(&t), "2026-11-07");
+        let tags: Vec<&str> = a.report.iter().map(|x| x.status.tag()).collect();
+        let n = waivable(&r).len();
+        assert_eq!(tags.len(), n + 2, "{:?}", a.report);
+        assert!(tags[..n].iter().all(|t| *t == "applied"), "{tags:?}");
+        assert_eq!(&tags[n..], ["stale", "malformed"]);
+        assert!(a.report.iter().all(|x| x.scope == "sdc"));
+        assert_eq!(a.report[0].status.results(), 1);
+    }
+
+    /// Rule: malformed commands are reported in file order, whether the command is another
+    /// command or a `waive_finding` that is not valid.
+    #[test]
+    fn malformed_commands_are_reported_in_file_order() {
+        let text = "waive_finding -reason {r}\nset x 1\nwaive_finding -id a -expires 2026-02-31\n";
+        let file = parse(text);
+        let got: Vec<String> = file.malformed.iter().map(ToString::to_string).collect();
+        assert_eq!(got, ["command 1 (no id): no `-id`", "command 2: `set` is not `waive_finding`",
+            "command 3 (a): `-expires 2026-02-31` is not a YYYY-MM-DD date"]);
     }
 
     #[test]
