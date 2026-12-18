@@ -1,0 +1,508 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vyges.com/schema/v1/vyges-waivers.schema.json",
+  "title": "Vyges waivers, postponements and manual rows",
+  "description": "One file format for every decision that only a person may make about a check's result, across all Vyges tools: a waiver (a finding is deliberately accepted, for a stated reason), a postponement (a checklist item not done yet, with a date), and a manual row (a checklist item no tool can decide). A tool run never writes an approved entry; the file changes only by a reviewed edit, so who decided, when and why stays with it.\n\nEach waiver names what it covers in its `scope`, which has exactly one key: `checklist` (cells of a sign-off checklist), `sdc` (one constraint-lint finding, by its id) or `drc` (layout-check results, by rule and place). A tool reads only the scopes it knows and leaves the others alone, so one project keeps one file.\n\nWhat counts: only an `approved` entry that has not expired changes a result. A `proposed` entry changes nothing; a tool reports what it would cover, so the reviewer sees its effect before approving. A `revoked` entry is kept for the record and changes nothing. Every tool reports, as findings of their own: an entry that covers nothing (stale), an approved one past its `expires` (expired), an id used twice (duplicate), and an entry it cannot read (malformed, with why; the other entries still apply).\n\nRules beyond the schema: ids are unique in the file and never reused (a withdrawn entry stays, `revoked`). Every date is a day the calendar has (`2026-02-31` matches the pattern and is refused).",
+  "x-version": "1.0.0",
+  "type": "object",
+  "required": [
+    "schema"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "schema": {
+      "const": "vyges-waivers/1"
+    },
+    "project": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The project the file is for. When given, a tool run for another project refuses the file."
+    },
+    "waivers": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/waiver"
+      }
+    },
+    "postponements": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/postponement"
+      }
+    },
+    "manual": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/manual"
+      }
+    }
+  },
+  "$defs": {
+    "date": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$"
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "person": {
+      "type": "object",
+      "required": [
+        "name",
+        "role"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/text"
+        },
+        "role": {
+          "$ref": "#/$defs/text",
+          "description": "The owner role (FE, DV, DFT, PD, ...) or the role that stands in for it."
+        }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/text",
+          "description": "A file, report or link that supports the decision."
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "item": {
+      "type": "object",
+      "required": [
+        "sheet",
+        "milestone",
+        "description"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "sheet": {
+          "$ref": "#/$defs/text"
+        },
+        "milestone": {
+          "$ref": "#/$defs/text",
+          "description": "As the sheet spells it, prefix included: `2-First Netlist`."
+        },
+        "description": {
+          "$ref": "#/$defs/text",
+          "description": "The row's Description, verbatim (runs of spaces count as one)."
+        },
+        "component": {
+          "type": "string"
+        },
+        "row": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A hint for a description that repeats; when it disagrees with the description, the description wins and the difference is reported."
+        }
+      }
+    },
+    "blocks": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/text"
+      },
+      "description": "Either the single word `all` or block names."
+    },
+    "region": {
+      "type": "object",
+      "required": [
+        "x0",
+        "y0",
+        "x1",
+        "y1"
+      ],
+      "additionalProperties": false,
+      "description": "A rectangle in microns, corners in any order. In the coordinates of `cell` when the scope names one, else of the top cell. A result touching it (edges included) is covered.",
+      "properties": {
+        "x0": {
+          "type": "number"
+        },
+        "y0": {
+          "type": "number"
+        },
+        "x1": {
+          "type": "number"
+        },
+        "y1": {
+          "type": "number"
+        }
+      }
+    },
+    "scope": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 1,
+      "additionalProperties": false,
+      "description": "What the entry covers: exactly one of these.",
+      "properties": {
+        "checklist": {
+          "type": "object",
+          "required": [
+            "items",
+            "blocks"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "items": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/$defs/item"
+              }
+            },
+            "blocks": {
+              "$ref": "#/$defs/blocks"
+            }
+          }
+        },
+        "sdc": {
+          "type": "object",
+          "required": [
+            "finding_id"
+          ],
+          "additionalProperties": false,
+          "description": "One constraint-lint finding. Matching is by `finding_id` only: the finding's code and message hashed, which survives edits elsewhere in the constraints and changes when what the finding is about changes. `code` and `objects` are for the human reader.",
+          "properties": {
+            "finding_id": {
+              "type": "string",
+              "pattern": "^[a-z0-9-]+:[0-9a-f]{12}$"
+            },
+            "code": {
+              "$ref": "#/$defs/text"
+            },
+            "objects": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/text"
+              }
+            }
+          }
+        },
+        "drc": {
+          "type": "object",
+          "required": [
+            "rules"
+          ],
+          "additionalProperties": false,
+          "description": "Layout-check results. Applied after the check, to whole results: the geometry is never cut. A result is covered when its rule is listed (or `*`) and its box touches a region; with `cell` the regions are in that cell's coordinates and apply at every placement of it (so a waiver follows an IP block wherever it is placed); with `cell` and no regions, the whole cell's extent at each placement. With neither, the entry covers every result of its rules.",
+          "properties": {
+            "rules": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/text"
+              },
+              "description": "Rule names as the deck spells them, or `*` for every rule."
+            },
+            "cell": {
+              "$ref": "#/$defs/text",
+              "description": "A cell (structure) name in the layout."
+            },
+            "regions": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/$defs/region"
+              }
+            },
+            "deck": {
+              "$ref": "#/$defs/text",
+              "description": "Optional: the rule deck the entry was written against (name or sha256). A run with another deck reports the entry as not applicable, rather than applying it."
+            }
+          }
+        }
+      }
+    },
+    "common": {
+      "type": "object",
+      "required": [
+        "id",
+        "title",
+        "state",
+        "scope",
+        "reason"
+      ],
+      "properties": {
+        "title": {
+          "$ref": "#/$defs/text"
+        },
+        "state": {
+          "enum": [
+            "proposed",
+            "approved",
+            "revoked"
+          ],
+          "description": "Only `approved` changes a result. `proposed` is reported with what it would cover; `revoked` is kept for the record."
+        },
+        "scope": {
+          "$ref": "#/$defs/scope"
+        },
+        "requested_by": {
+          "$ref": "#/$defs/person"
+        },
+        "approved_by": {
+          "$ref": "#/$defs/person"
+        },
+        "approved_on": {
+          "$ref": "#/$defs/date"
+        },
+        "revoked_on": {
+          "$ref": "#/$defs/date"
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/evidence"
+          }
+        },
+        "links": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/text"
+          }
+        },
+        "reason": {
+          "$ref": "#/$defs/text",
+          "description": "The whole reason, written for someone new to the chip."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "approved"
+              }
+            },
+            "required": [
+              "state"
+            ]
+          },
+          "then": {
+            "required": [
+              "approved_by",
+              "approved_on"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "revoked_on"
+            ]
+          },
+          "then": {
+            "properties": {
+              "state": {
+                "const": "revoked"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "waiver": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/common"
+        }
+      ],
+      "unevaluatedProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^W-[0-9]{4}$"
+        },
+        "expires": {
+          "$ref": "#/$defs/date",
+          "description": "The last day it counts. Without it, a waiver counts until revoked."
+        }
+      }
+    },
+    "postponement": {
+      "description": "Checklist only: `scope` must be `checklist`.",
+      "allOf": [
+        {
+          "$ref": "#/$defs/common"
+        },
+        {
+          "properties": {
+            "scope": {
+              "required": [
+                "checklist"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "approved"
+              }
+            },
+            "required": [
+              "state"
+            ]
+          },
+          "then": {
+            "required": [
+              "eta"
+            ]
+          }
+        }
+      ],
+      "unevaluatedProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^P-[0-9]{4}$"
+        },
+        "eta": {
+          "$ref": "#/$defs/date",
+          "description": "When it will be done. The last day it counts: after it the gate's result shows again and the entry is reported overdue."
+        },
+        "waiting_on": {
+          "$ref": "#/$defs/text",
+          "description": "The input it waits for: an IP delivery, another team's data."
+        },
+        "deferred_to": {
+          "$ref": "#/$defs/text",
+          "description": "A later milestone or chip it is deferred to."
+        }
+      }
+    },
+    "manual": {
+      "title": "Manual",
+      "description": "Checklist only. Manual means no tool sets the row's state: the team decides, out of band, and records it here (`state`, `state_by`, `state_on`). Until a state is set the row's cells show Manual; once set they show it prefixed with M- (M-Completed, M-N/A, M-Waived, M-Postponed, M-In-Progress), so a reader can tell a hand-set state from a gate's. A manual entry has no proposed / approved / revoked cycle: it counts while it is in the file.",
+      "type": "object",
+      "required": [
+        "id",
+        "title",
+        "items",
+        "blocks",
+        "reason"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "state"
+            ]
+          },
+          "then": {
+            "required": [
+              "state_by",
+              "state_on"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "Postponed"
+              }
+            },
+            "required": [
+              "state"
+            ]
+          },
+          "then": {
+            "required": [
+              "eta"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "eta"
+            ]
+          },
+          "then": {
+            "properties": {
+              "state": {
+                "const": "Postponed"
+              }
+            },
+            "required": [
+              "state"
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^M-[0-9]{4}$"
+        },
+        "title": {
+          "$ref": "#/$defs/text"
+        },
+        "items": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/item"
+          }
+        },
+        "blocks": {
+          "$ref": "#/$defs/blocks"
+        },
+        "requested_by": {
+          "$ref": "#/$defs/person"
+        },
+        "state": {
+          "enum": [
+            "In-Progress",
+            "In Progress",
+            "Waived",
+            "Postponed",
+            "Completed",
+            "N/A"
+          ],
+          "description": "The row's state as the team has set it. Absent: the cells show Manual."
+        },
+        "state_by": {
+          "$ref": "#/$defs/person"
+        },
+        "state_on": {
+          "$ref": "#/$defs/date"
+        },
+        "eta": {
+          "$ref": "#/$defs/date"
+        },
+        "reason": {
+          "$ref": "#/$defs/text"
+        }
+      }
+    }
+  }
+}
