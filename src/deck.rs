@@ -56,6 +56,10 @@ pub struct Unsettled {
     /// What running a script could not do as the deck asked (a command or tool package the reader does not
     /// have, a script error), each with the deck file and line; read as deck problems.
     pub script_problems: Vec<String>,
+    /// The same, for a command run while the rule text it wrote, on both sides of the call, was in a part
+    /// the options leave out (`#IFDEF` false): what the command would have given cannot reach a rule in this
+    /// run, so it is not a deck problem here. Counted and shown, not hidden.
+    pub inactive_script_problems: Vec<String>,
 }
 
 /// A statement of the active deck.
@@ -202,20 +206,36 @@ impl Pre<'_> {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
         if first.strip_prefix("#!").is_some_and(|r| r.trim().eq_ignore_ascii_case("tvf")) {
-            let (lines, problems) = run_script(path, self.env)?;
+            let (lines, problems) = run_script_placed(path, self.env)?;
             self.un.scripts.push(name.clone());
-            self.un.script_problems.extend(problems);
-            return self.lines(&name, lines.into_iter().map(|l| (l.file, l.no, l.text)), top);
+            let mut trace = Vec::new();
+            let blank: Vec<bool> = lines.iter().map(|l| l.text.trim().is_empty()).collect();
+            self.lines(&name, lines.into_iter().map(|l| (l.file, l.no, l.text)), top, Some(&mut trace))?;
+            for (k, p) in problems {
+                if switched_off(&trace, &blank, k) {
+                    self.un.inactive_script_problems.push(p);
+                } else {
+                    self.un.script_problems.push(p);
+                }
+            }
+            return Ok(());
         }
-        self.lines(&name, text.lines().enumerate().map(|(no, raw)| (name.clone(), no + 1, raw.to_string())), top)
+        self.lines(&name, text.lines().enumerate().map(|(no, raw)| (name.clone(), no + 1, raw.to_string())), top, None)
     }
 
     /// The directive and include pass over one file's lines (a script's lines: the rule text it wrote).
-    fn lines(&mut self, name: &str, raw: impl Iterator<Item = (String, usize, String)>, top: bool) -> std::io::Result<()> {
+    /// `trace`, for a script's lines: whether the text is active before each line (entry `k` is the state
+    /// after line `k - 1`), then the state at the end, so a problem the script reported after `k` lines can be
+    /// placed in the rule text.
+    fn lines(&mut self, name: &str, raw: impl Iterator<Item = (String, usize, String)>, top: bool,
+             mut trace: Option<&mut Vec<bool>>) -> std::io::Result<()> {
         // (parent active, this branch taken)
         let mut stack: Vec<(bool, bool)> = Vec::new();
         let (mut act, mut depth, mut in_block, mut crypt) = (true, 0i64, false, false);
         for (file, no, raw) in raw {
+            if let Some(t) = trace.as_deref_mut() {
+                t.push(act);
+            }
             // an encrypted block: skipped whole, to its #ENDCRYPT (its payload may hold anything, comment marks
             // included)
             if crypt || raw.trim_start().get(..8).is_some_and(|h| h.eq_ignore_ascii_case("#DECRYPT")) {
@@ -301,6 +321,9 @@ impl Pre<'_> {
             depth = (depth + s.matches('{').count() as i64 - s.matches('}').count() as i64).max(0);
             self.out.push(Line { file, no, text: line.trim_end().to_string() });
         }
+        if let Some(t) = trace {
+            t.push(act);
+        }
         if !stack.is_empty() {
             self.un.unclosed.push(format!("{name}: {} open", stack.len()));
         }
@@ -318,11 +341,28 @@ const TVF_RUNTIME: &str = include_str!("deck_tvf.tcl");
 /// run's environment, as the tool's own run reads its options from the environment. No interpreter: an
 /// error that says so, never an empty deck.
 pub fn run_script(path: &Path, env: &HashMap<String, String>) -> std::io::Result<(Vec<Line>, Vec<String>)> {
+    run_script_placed(path, env).map(|(l, p)| (l, p.into_iter().map(|(_, p)| p).collect()))
+}
+
+/// A script problem with how many rule-text lines the script had written when it was reported.
+type Placed = (usize, String);
+
+/// [`run_script`], each problem placed (see [`Placed`]).
+fn run_script_placed(path: &Path, env: &HashMap<String, String>) -> std::io::Result<(Vec<Line>, Vec<Placed>)> {
     let tclsh = std::env::var("VYGES_TCLSH").unwrap_or_else(|_| "tclsh".to_string());
     run_script_with(&tclsh, path, env)
 }
 
-fn run_script_with(tclsh: &str, path: &Path, env: &HashMap<String, String>) -> std::io::Result<(Vec<Line>, Vec<String>)> {
+/// A script problem reported after `k` rule-text lines is in a switched-off part when the text is inactive
+/// where it was reported (after line `k - 1`) and stays so through the next non-blank line the script wrote
+/// (which carries the command's result, e.g. a `SETLAYER` line). Both, not one: a result kept in a variable
+/// past an `#ENDIF` reaches the active side. Blank lines (a `VERBATIM` block's own line breaks) are skipped.
+fn switched_off(trace: &[bool], blank: &[bool], k: usize) -> bool {
+    let next = (k..blank.len()).find(|&j| !blank[j]);
+    trace.get(k) == Some(&false) && next.is_none_or(|j| trace.get(j + 1).is_none_or(|a| !a))
+}
+
+fn run_script_with(tclsh: &str, path: &Path, env: &HashMap<String, String>) -> std::io::Result<(Vec<Line>, Vec<Placed>)> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static RUNS: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!("vyges-deck-tvf-{}-{}", std::process::id(), RUNS.fetch_add(1, Ordering::Relaxed)));
@@ -355,13 +395,13 @@ fn run_script_with(tclsh: &str, path: &Path, env: &HashMap<String, String>) -> s
             for rec in String::from_utf8_lossy(&b).lines() {
                 let mut f = rec.splitn(4, '\t');
                 let (Some(kind), Some(file), Some(no), Some(text)) = (f.next(), f.next(), f.next(), f.next()) else {
-                    problems.push(format!("{}: script run record not read: {rec}", path.display()));
+                    problems.push((lines.len(), format!("{}: script run record not read: {rec}", path.display())));
                     continue;
                 };
                 let no: usize = no.parse().unwrap_or(0);
                 match kind {
                     "T" => lines.push(Line { file: file.to_string(), no, text: text.to_string() }),
-                    _ => problems.push(format!("{file}:{no} {text}")),
+                    _ => problems.push((lines.len(), format!("{file}:{no} {text}"))),
                 }
             }
             (lines, problems)
@@ -1222,6 +1262,37 @@ mod tests {
         assert!(probs[1].starts_with("t12.cal:5 ") && probs[1].contains("`ToolPkg`"), "{probs:?}");
         assert!(probs[2].starts_with("t12.cal:7 ") && probs[2].contains("boom"), "{probs:?}");
         assert_eq!(st.len(), 2, "A and the LAYER statement, nothing after the error: {st:?}");
+    }
+
+    /// Rule: a script command the reader does not have, run while the rule text on both sides of it is in a
+    /// switched-off part (`#IFDEF` false under the options given), is not a deck problem: its result cannot
+    /// reach a rule. It is kept apart (counted), and with the option on it is a deck problem again. The shape
+    /// is a foundry deck's optional device-measurement section: `#IFDEF` written by `VERBATIM`, a tool
+    /// package, and derived layers set from that package's commands.
+    #[test]
+    fn script_problems_in_switched_off_text_are_set_apart() {
+        let script = "#! tvf\nnamespace import tvf::*\nVERBATIM {LAYER M1 1}\nVERBATIM {\n#IFDEF $MEASURE_ON\n}\n\
+                      package require ToolPkg\nSETLAYER m_end = [ tool::measure -base M1 ]\nVERBATIM {\n#ENDIF\n}\n\
+                      VENDOR_THING x\nRULECHECK A { OUTLAYER M1 }\n";
+        let top = deck(&[("t16.cal", script)]);
+        let (_, un, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert_eq!(un.inactive_script_problems.len(), 2, "the package and its command: {:?}", un.inactive_script_problems);
+        assert!(un.inactive_script_problems[0].starts_with("t16.cal:7 ") && un.inactive_script_problems[0].contains("`ToolPkg`"));
+        assert!(un.inactive_script_problems[1].starts_with("t16.cal:8 ") && un.inactive_script_problems[1].contains("`tool::measure`"));
+        assert_eq!(probs.len(), 1, "only the command outside the switched-off part: {probs:?}");
+        assert!(probs[0].starts_with("t16.cal:12 ") && probs[0].contains("`VENDOR_THING`"), "{probs:?}");
+        let top = deck(&[("t16b.cal", script)]);
+        let (_, un, probs) = read_deck(&top, &env(&[("MEASURE_ON", "1")])).unwrap();
+        assert!(un.inactive_script_problems.is_empty(), "{:?}", un.inactive_script_problems);
+        assert_eq!(probs.len(), 3, "switched on, all three are deck problems: {probs:?}");
+        // a result kept in a variable and written after the `#ENDIF` does reach the rules: the command is
+        // the last thing before the part ends, so it stays a deck problem
+        let kept = "#! tvf\nnamespace import tvf::*\nVERBATIM {\n#IFDEF $MEASURE_ON\n}\nset w [ tool::width ]\n\
+                    VERBATIM {\n#ENDIF\n}\nVERBATIM \"LAYER M1 1$w\"\n";
+        let top = deck(&[("t16c.cal", kept)]);
+        let (_, un, probs) = read_deck(&top, &env(&[])).unwrap();
+        assert!(un.inactive_script_problems.is_empty(), "{:?}", un.inactive_script_problems);
+        assert!(probs.len() == 1 && probs[0].starts_with("t16c.cal:6 ") && probs[0].contains("`tool::width`"), "{probs:?}");
     }
 
     /// Rule: without a Tcl interpreter a script deck is refused with an error that says so; it is never
