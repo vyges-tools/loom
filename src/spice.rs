@@ -131,6 +131,70 @@ impl Netlist {
     /// **flattened to primitive devices** against the full subckt table (see
     /// [`flatten`]).
     pub fn parse(text: &str, top: Option<&str>) -> Result<Netlist, SpiceError> {
+        Netlist::parse_with(text, top, &DeviceMap::default())
+    }
+
+    /// [`Netlist::parse`], with the kit's device models named in `map` (see [`DeviceMap`]); a model
+    /// the map does not name falls back to the substring rule of [`recognize_device_kind`].
+    pub fn parse_with(
+        text: &str,
+        top: Option<&str>,
+        map: &DeviceMap,
+    ) -> Result<Netlist, SpiceError> {
+        let Library { subckts, top: flat, globals } = Library::parse(text)?;
+        // subckt-definition table (case-insensitive lookup by name)
+        let table: FlatMap<String, Netlist> =
+            subckts.iter().map(|s| (s.name.to_ascii_lowercase(), s.clone())).collect();
+
+        let chosen = if let Some(want) = top {
+            table
+                .get(&want.to_ascii_lowercase())
+                .cloned()
+                .ok_or_else(|| SpiceError(format!("subckt {want:?} not found")))?
+        } else if !flat.is_empty() {
+            // A DECK WITH DEVICES IS THE CIRCUIT. Subckts are definitions it may instantiate,
+            // not candidates to be it — so when the top level has devices of its own, that is
+            // the netlist, and the definitions are flattened into it below.
+            //
+            // Choosing "the single subckt" whenever there was exactly one discarded the whole
+            // top-level deck without a word: a netlist defining one cell and instantiating it
+            // alongside a few discretes read as the cell definition alone, and an LVS compare of
+            // it against a layout compared the wrong thing entirely.
+            Netlist { name: "(top)".into(), ports: Vec::new(), devices: flat }
+        } else {
+            // An empty deck: the netlist is a library of definitions, and one of them is the
+            // subject. Unambiguous only if there is exactly one.
+            match subckts.len() {
+                0 => Netlist { name: "(top)".into(), ports: Vec::new(), devices: flat },
+                1 => subckts.into_iter().next().unwrap(),
+                _ => {
+                    return Err(SpiceError(format!(
+                        "{} subckts and no top-level devices; pass `top:` to choose ({})",
+                        subckts.len(),
+                        subckts.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
+                    )))
+                }
+            }
+        };
+
+        Ok(flatten_with(&chosen, &table, &globals, map))
+    }
+}
+
+/// A netlist **as written**: every `.subckt` in file order, unflattened, and the top-level deck.
+/// What a reader that works cell by cell needs (a schematic drawer: one sheet per cell, a
+/// sub-cell as a block); [`Netlist::parse`] flattens the same text for a compare.
+#[derive(Debug, Clone, Default)]
+pub struct Library {
+    pub subckts: Vec<Netlist>,
+    /// Devices outside any `.subckt`.
+    pub top: Vec<Device>,
+    /// `.global` nets, and SPICE node `0`.
+    pub globals: std::collections::BTreeSet<String>,
+}
+
+impl Library {
+    pub fn parse(text: &str) -> Result<Library, SpiceError> {
         let stmts = statements(text);
         // collect subckts + global nets
         let mut subckts: Vec<Netlist> = Vec::new();
@@ -194,43 +258,98 @@ impl Netlist {
             }
         }
 
-        // subckt-definition table (case-insensitive lookup by name)
-        let table: FlatMap<String, Netlist> =
-            subckts.iter().map(|s| (s.name.to_ascii_lowercase(), s.clone())).collect();
-
-        let chosen = if let Some(want) = top {
-            table
-                .get(&want.to_ascii_lowercase())
-                .cloned()
-                .ok_or_else(|| SpiceError(format!("subckt {want:?} not found")))?
-        } else if !flat.is_empty() {
-            // A DECK WITH DEVICES IS THE CIRCUIT. Subckts are definitions it may instantiate,
-            // not candidates to be it — so when the top level has devices of its own, that is
-            // the netlist, and the definitions are flattened into it below.
-            //
-            // Choosing "the single subckt" whenever there was exactly one discarded the whole
-            // top-level deck without a word: a netlist defining one cell and instantiating it
-            // alongside a few discretes read as the cell definition alone, and an LVS compare of
-            // it against a layout compared the wrong thing entirely.
-            Netlist { name: "(top)".into(), ports: Vec::new(), devices: flat }
-        } else {
-            // An empty deck: the netlist is a library of definitions, and one of them is the
-            // subject. Unambiguous only if there is exactly one.
-            match subckts.len() {
-                0 => Netlist { name: "(top)".into(), ports: Vec::new(), devices: flat },
-                1 => subckts.into_iter().next().unwrap(),
-                _ => {
-                    return Err(SpiceError(format!(
-                        "{} subckts and no top-level devices; pass `top:` to choose ({})",
-                        subckts.len(),
-                        subckts.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
-                    )))
-                }
-            }
-        };
-
-        Ok(flatten(&chosen, &table, &globals))
+        Ok(Library { subckts, top: flat, globals })
     }
+
+    /// The cell named `name` (case-insensitive), one level deep: an `X` whose model is a device
+    /// (named in `map`, else by [`recognize_device_kind`]) becomes that device, every other `X`
+    /// stays an instance of its cell. `None` if no such cell.
+    pub fn cell(&self, name: &str, map: &DeviceMap) -> Option<Netlist> {
+        let c = self.subckts.iter().find(|c| c.name.eq_ignore_ascii_case(name))?;
+        let devices =
+            c.devices.iter().map(|d| as_device(d, map).unwrap_or_else(|| d.clone())).collect();
+        Some(Netlist { name: c.name.clone(), ports: c.ports.clone(), devices })
+    }
+}
+
+/// The device kind of each kit device model a netlist instantiates as an `X` (`Xq1 c b e vpnp`),
+/// named by the kit rather than guessed from the model's name: the substring rule of
+/// [`recognize_device_kind`] knows `nfet`/`pfet`/`_pnp`/`diode`, and misses a bipolar or a
+/// resistor named otherwise. Model names compare case-insensitively.
+#[derive(Debug, Clone, Default)]
+pub struct DeviceMap {
+    kinds: BTreeMap<String, char>,
+}
+
+impl DeviceMap {
+    /// `pairs`: (model, kind), kind one of `M Q R C L D`. An unknown kind is an error, not a guess.
+    pub fn new<'a>(
+        pairs: impl IntoIterator<Item = (&'a str, char)>,
+    ) -> Result<DeviceMap, SpiceError> {
+        let mut kinds = BTreeMap::new();
+        for (m, k) in pairs {
+            let k = k.to_ascii_uppercase();
+            if !matches!(k, 'M' | 'Q' | 'R' | 'C' | 'L' | 'D') {
+                let why = format!("device model {m:?}: kind {k:?} is not one of M Q R C L D");
+                return Err(SpiceError(why));
+            }
+            kinds.insert(m.to_ascii_lowercase(), k);
+        }
+        Ok(DeviceMap { kinds })
+    }
+
+    /// Read `MODEL KIND` lines (`#` comments, blank lines skipped).
+    pub fn parse(text: &str) -> Result<DeviceMap, SpiceError> {
+        let mut pairs = Vec::new();
+        for (n, line) in text.lines().enumerate() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let kind = f.get(1).and_then(|k| k.chars().next());
+            let (Some(m), Some(k), None) = (f.first(), kind, f.get(2)) else {
+                let why = format!("device map line {}: want MODEL KIND: {line:?}", n + 1);
+                return Err(SpiceError(why));
+            };
+            if f[1].len() != 1 {
+                let why = format!("device map line {}: kind {:?} is not one letter", n + 1, f[1]);
+                return Err(SpiceError(why));
+            }
+            pairs.push((*m, k));
+        }
+        DeviceMap::new(pairs)
+    }
+
+    /// The kind the map gives `model`, if it names it.
+    pub fn kind(&self, model: &str) -> Option<char> {
+        self.kinds.get(&model.to_ascii_lowercase()).copied()
+    }
+}
+
+/// Terminals a device of `kind` may have when written as an `X`: a body or substrate pin is
+/// allowed beside the usual ones (a 3-terminal resistor, a 4-terminal bipolar).
+fn terms_fit(kind: char, n: usize) -> bool {
+    match kind {
+        'M' => n == 4,
+        'Q' => n == 3 || n == 4,
+        'R' | 'C' | 'L' => n == 2 || n == 3,
+        'D' => n == 2,
+        _ => false,
+    }
+}
+
+/// `d` as the primitive device it stands for, when it is an `X` of a device model.
+fn as_device(d: &Device, map: &DeviceMap) -> Option<Device> {
+    if d.kind != 'X' {
+        return None;
+    }
+    let k = match map.kind(&d.model) {
+        Some(k) if terms_fit(k, d.nodes.len()) => k,
+        Some(_) => return None, // named, but wired as something else: left an instance, not guessed
+        None => recognize_device_kind(&d.model, d.nodes.len())?,
+    };
+    Some(Device { kind: k, ..d.clone() })
 }
 
 use std::collections::BTreeMap as FlatMap;
@@ -251,6 +370,16 @@ pub fn flatten(
     table: &FlatMap<String, Netlist>,
     globals: &std::collections::BTreeSet<String>,
 ) -> Netlist {
+    flatten_with(top, table, globals, &DeviceMap::default())
+}
+
+/// [`flatten`], with the kit's device models named in `map`.
+pub fn flatten_with(
+    top: &Netlist,
+    table: &FlatMap<String, Netlist>,
+    globals: &std::collections::BTreeSet<String>,
+    map: &DeviceMap,
+) -> Netlist {
     let mut out: Vec<Device> = Vec::new();
     // current frame: formal->resolved-actual substitution + instance-path prefix
     let resolve = |node: &str, subst: &FlatMap<String, String>, prefix: &str| -> String {
@@ -263,7 +392,7 @@ pub fn flatten(
         }
     };
     // explicit recursion guarded by depth; globals/ports captured in `resolve`
-    expand(top, table, &FlatMap::new(), "", 0, &resolve, &mut out);
+    expand(top, table, &FlatMap::new(), "", 0, &resolve, map, &mut out);
     Netlist { name: top.name.clone(), ports: top.ports.clone(), devices: out }
 }
 
@@ -275,6 +404,7 @@ fn expand(
     prefix: &str,
     depth: usize,
     resolve: &Resolve<'_>,
+    map: &DeviceMap,
     out: &mut Vec<Device>,
 ) {
     for d in &cell.devices {
@@ -284,17 +414,9 @@ fn expand(
         // emit it as that device kind so it compares identically to the schematic's
         // `M`/`D`/`Q` form. This also stops us from flattening a device subckt's
         // parasitic internals (the `d g s b` MOSFET vs its diode-laden model body).
-        if d.kind == 'X' {
-            if let Some(k) = recognize_device_kind(&d.model, nodes.len()) {
-                out.push(Device {
-                    kind: k,
-                    name: format!("{prefix}{}", d.name),
-                    nodes,
-                    model: d.model.clone(),
-                    params: d.params.clone(),
-                });
-                continue;
-            }
+        if let Some(p) = as_device(d, map) {
+            out.push(Device { name: format!("{prefix}{}", d.name), nodes, ..p });
+            continue;
         }
         let sub = (d.kind == 'X')
             .then(|| table.get(&d.model.to_ascii_lowercase()))
@@ -305,7 +427,7 @@ fn expand(
                 let child_subst: FlatMap<String, String> =
                     def.ports.iter().cloned().zip(nodes.iter().cloned()).collect();
                 let child_prefix = format!("{prefix}{}/", d.name);
-                expand(def, table, &child_subst, &child_prefix, depth + 1, resolve, out);
+                expand(def, table, &child_subst, &child_prefix, depth + 1, resolve, map, out);
             }
             _ => out.push(Device {
                 kind: d.kind,
@@ -446,6 +568,64 @@ fn statements(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cell with a 3-terminal resistor, a bipolar and an inverter, all written as `X`, as a
+    /// kit-based netlist writes them. Model names that the substring rule does not know.
+    const KIT: &str = "\
+.subckt inv a y vdd vss
+Mp y a vdd vdd pfet l=0.15
+Mn y a vss vss nfet l=0.15
+.ends
+.subckt core out vdd vss
+Xq1 vss vss e1 qp m=2
+Xr1 out e1 vss res3 w=1u l=10u
+Xi1 out o vdd vss inv
+.ends
+";
+
+    /// **A drawing reads one cell at a time.** The library keeps each `.subckt` as written, in
+    /// file order; `cell` turns device `X`s into devices and leaves a sub-cell an instance.
+    #[test]
+    fn a_library_keeps_the_hierarchy() {
+        let lib = Library::parse(KIT).expect("well-formed deck");
+        let names: Vec<&str> = lib.subckts.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["inv", "core"]);
+        let map = DeviceMap::new([("qp", 'Q'), ("res3", 'R')]).expect("known kinds");
+        let core = lib.cell("CORE", &map).expect("core is defined");
+        let kinds: Vec<(char, &str)> =
+            core.devices.iter().map(|d| (d.kind, d.name.as_str())).collect();
+        assert_eq!(kinds, [('Q', "Xq1"), ('R', "Xr1"), ('X', "Xi1")]);
+        assert_eq!(core.devices[1].nodes, ["out", "e1", "vss"], "the body pin stays");
+        assert_eq!(core.devices[0].params["m"], 2.0);
+        assert!(lib.cell("nosuch", &map).is_none());
+    }
+
+    /// **The kit names its devices; the name is not guessed.** Without the map `qp` and `res3`
+    /// stay opaque instances (the substring rule knows `_pnp`, not `qp`), and a compare would see
+    /// two devices it cannot match. A model named in the map but wired with the wrong number of
+    /// pins stays an instance rather than becoming a wrong device.
+    #[test]
+    fn the_device_map_decides_and_the_pin_count_must_fit() {
+        let none = Netlist::parse(KIT, Some("core")).expect("parses");
+        assert_eq!(none.devices.iter().filter(|d| d.kind == 'X').count(), 2);
+        let map = DeviceMap::parse("# kit devices\nqp Q\nres3 R\n").expect("two lines");
+        let with = Netlist::parse_with(KIT, Some("core"), &map).expect("parses");
+        let kinds: Vec<char> = with.devices.iter().map(|d| d.kind).collect();
+        assert_eq!(kinds, ['Q', 'R', 'M', 'M'], "flattened, the inverter's transistors last");
+        let wrong = DeviceMap::new([("res3", 'M')]).expect("M is a kind");
+        let lib = Library::parse(KIT).expect("parses");
+        let core = lib.cell("core", &wrong).expect("defined");
+        assert_eq!(core.devices[1].kind, 'X', "3 pins is no transistor");
+    }
+
+    #[test]
+    fn a_bad_device_map_is_an_error() {
+        assert!(DeviceMap::parse("qp Z\n").is_err(), "Z is no device kind");
+        assert!(DeviceMap::parse("qp\n").is_err(), "no kind");
+        assert!(DeviceMap::parse("qp Q extra\n").is_err(), "a third field");
+        assert!(DeviceMap::parse("qp QQ\n").is_err(), "a kind is one letter");
+        assert!(DeviceMap::parse("\n# only a comment\n").is_ok());
+    }
 
     const NL: &str = "\
 .subckt inv A Y VDD VSS
