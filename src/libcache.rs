@@ -19,7 +19,9 @@ use crate::liberty::{Arc, Cell, ClkEdge, Constraint, Dir, Lib, LibGroups, Lvf, O
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8; 4] = b"VLCT"; // Vyges Liberty Cache — bump the trailing digit on any format change
+const MAGIC: &[u8; 4] = b"VLCU"; // Vyges Liberty Cache — bump the trailing digit on any format change
+                                 // VLCU: Pin keeps `three_state`, `set_clr_from`, `check_from` (decoded
+                                 //       as empty before: a tri-state pin read as always driving).
                                  // VLCT: Arc and Constraint gained `sdf_cond`.
                                  // VLCS: Arc gained `retain`.
                                  // VLCQ: Pin gained `clock_gate_enable`, `clock_gate_test`.
@@ -398,6 +400,19 @@ fn enc_pin(w: &mut W, p: &Pin) {
             enc_arc(w, a);
         }
     }
+    match &p.three_state {
+        Some(t) => {
+            w.u8(1);
+            w.s(t);
+        }
+        None => w.u8(0),
+    }
+    for names in [&p.set_clr_from, &p.check_from] {
+        w.u64(names.len() as u64);
+        for n in names {
+            w.s(n);
+        }
+    }
 }
 fn dec_pin(r: &mut R) -> Option<Pin> {
     let name = r.s()?;
@@ -453,6 +468,12 @@ fn dec_pin(r: &mut R) -> Option<Pin> {
             paths.push(dec_arc(r)?);
         }
     }
+    let three_state = match r.u8()? {
+        0 => None,
+        _ => Some(r.s()?),
+    };
+    let mut names = || -> Option<Vec<String>> { (0..r.u64()?).map(|_| r.s()).collect() };
+    let (set_clr_from, check_from) = (names()?, names()?);
     Some(Pin {
         name,
         direction,
@@ -464,8 +485,8 @@ fn dec_pin(r: &mut R) -> Option<Pin> {
         clock_gate_enable,
         clock_gate_test,
         function,
-        three_state: None,
-        set_clr_from: Vec::new(),
+        three_state,
+        set_clr_from,
         clock_tree_paths,
         setup,
         hold,
@@ -476,7 +497,7 @@ fn dec_pin(r: &mut R) -> Option<Pin> {
         is_reg_clk,
         is_reg_output,
         is_check_clk,
-        check_from: Vec::new(),
+        check_from,
     })
 }
 
@@ -994,6 +1015,36 @@ library (neg) {
         let p = &back.cells["CG"].pins;
         assert!(p["TE"].clock_gate_test && !p["TE"].clock_gate_enable);
         assert!(p["E"].clock_gate_enable && !p["E"].clock_gate_test);
+    }
+
+    /// A pin's `three_state`, `set_clr_from` and `check_from` survive the cache. Decoded as empty, a
+    /// tri-state pin read as always driving: a pad with its data input tied low was a constant 0
+    /// on every load after the first, and nothing through it was timed.
+    #[test]
+    fn three_state_and_pin_name_lists_survive_the_cache() {
+        let lib = Lib::parse(
+            "library(k) { cell (P) {\n\
+             pin (A) { direction : input; }\n\
+             pin (OE) { direction : input; }\n\
+             pin (PAD) { direction : inout; function : \"A\"; three_state : \"!OE\"; } }\n\
+             cell (R) { ff (IQ, IQN) { clocked_on : \"CK\"; next_state : \"D\"; clear : \"!RN\"; }\n\
+             pin (CK) { direction : input; clock : true; }\n\
+             pin (D) { direction : input;\n\
+               timing () { related_pin : \"CK\"; timing_type : setup_rising; rise_constraint (scalar) { values (\"0.1\"); } } }\n\
+             pin (RN) { direction : input; }\n\
+             pin (Q) { direction : output; function : \"IQ\";\n\
+               timing () { related_pin : \"RN\"; timing_type : clear; timing_sense : positive_unate; cell_fall (scalar) { values (\"0.1\"); } } } } }",
+        )
+        .unwrap();
+        let back = decode(&encode(&lib)).expect("decode");
+        for (c, p) in [("P", "PAD"), ("R", "D"), ("R", "Q")] {
+            let (a, b) = (&lib.cells[c].pins[p], &back.cells[c].pins[p]);
+            assert_eq!(a.three_state, b.three_state, "{c}/{p} three_state");
+            assert_eq!(a.set_clr_from, b.set_clr_from, "{c}/{p} set_clr_from");
+            assert_eq!(a.check_from, b.check_from, "{c}/{p} check_from");
+        }
+        assert_eq!(back.cells["P"].pins["PAD"].three_state(), Some("!OE"));
+        assert!(!lib.cells["R"].pins["Q"].set_clr_from.is_empty() && !lib.cells["R"].pins["D"].check_from.is_empty(), "the lists under test are not empty");
     }
 
     /// The cell kinds a filter reads (`is_memory`, `is_pad`, `is_level_shifter`) survive the cache.
