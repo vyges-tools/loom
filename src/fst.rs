@@ -741,13 +741,14 @@ fn decode_time_table(
     } else {
         zlib(data).map_err(FstError)?
     };
-    let mut times = Vec::with_capacity(count);
+    // `count` comes from the file: an entry takes at least a byte, so it cannot ask for more than there is
+    let mut times = Vec::with_capacity(count.min(raw.len()));
     let mut o = 0usize;
     let mut acc: u64 = 0;
     while times.len() < count && o < raw.len() {
         let (d, no) = uvarint(&raw, o)?;
         o = no;
-        acc += d;
+        acc = acc.checked_add(d).ok_or_else(|| FstError("time overflow".into()))?;
         times.push(acc);
     }
     Ok(times)
@@ -756,23 +757,17 @@ fn decode_time_table(
 // ---- small helpers -------------------------------------------------------------
 
 fn be_u64(b: &[u8], o: usize) -> Result<u64, FstError> {
-    b.get(o..o + 8)
+    o.checked_add(8)
+        .and_then(|end| b.get(o..end))
         .map(|s| u64::from_be_bytes(s.try_into().unwrap()))
         .ok_or_else(|| FstError("truncated u64".into()))
 }
 
+/// The varint at `o` and the offset after it. One reader for both FST paths: the copy that stood here lacked the
+/// guard against a varint of more than 64 bits.
 fn uvarint(b: &[u8], mut o: usize) -> Result<(u64, usize), FstError> {
-    let mut r: u64 = 0;
-    let mut s = 0u32;
-    loop {
-        let x = *b.get(o).ok_or_else(|| FstError("varint overrun".into()))?;
-        o += 1;
-        r |= ((x & 0x7f) as u64) << s;
-        if x & 0x80 == 0 {
-            return Ok((r, o));
-        }
-        s += 7;
-    }
+    let v = crate::fst_wave::uvarint(b, &mut o)?;
+    Ok((v, o))
 }
 
 /// Interpret an unsigned-decoded LEB128 as a signed value, sign-extending from the top bit of
@@ -852,6 +847,10 @@ fn zlib(data: &[u8]) -> Result<Vec<u8>, String> {
     miniz_oxide::inflate::decompress_to_vec_zlib(data).map_err(|e| format!("zlib: {e:?}"))
 }
 
+#[cfg(kani)]
+#[path = "proofs/fst.rs"]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -865,6 +864,20 @@ mod tests {
     /// documented end of what was written, not a corrupt file — and it must be reported as
     /// what it is rather than as a block that overruns the file, which is how a zero length
     /// looks if you subtract from it.
+    #[test]
+    fn damaged_numbers_are_refused_without_a_panic() {
+        // eleven bytes: more than 64 bits. The bits above are dropped, as the waveform reader drops them.
+        let long = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+        assert_eq!(uvarint(&long, 0).unwrap(), (u64::MAX, 11));
+        assert!(be_u64(&long, usize::MAX).is_err());
+        // a time table that claims more entries than it has bytes, then one whose times pass 64 bits
+        assert_eq!(decode_time_table(&[1, 2], 2, 2, usize::MAX).unwrap(), vec![1, 3]);
+        let mut t = Vec::new();
+        crate::fst_writer::put_uvarint(&mut t, u64::MAX);
+        t.push(1);
+        assert!(decode_time_table(&t, t.len(), t.len(), 2).is_err());
+    }
+
     #[test]
     fn an_aborted_dump_is_reported_as_one_and_does_not_panic() {
         let mut f = vec![0u8]; // FST_BL_HDR

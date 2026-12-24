@@ -1082,6 +1082,10 @@ pub(crate) fn bus_bits(value: &str, width: usize) -> Vec<char> {
     out
 }
 
+#[cfg(kani)]
+#[path = "proofs/vcd.rs"]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -81,7 +81,15 @@ struct R<'a> {
     b: &'a [u8],
     i: usize,
 }
-impl R<'_> {
+impl<'a> R<'a> {
+    /// A length, then that many bytes.
+    fn bytes(&mut self) -> Option<&'a [u8]> {
+        let n = self.u64()? as usize;
+        let end = self.i.checked_add(n)?;
+        let s = self.b.get(self.i..end)?;
+        self.i = end;
+        Some(s)
+    }
     fn u8(&mut self) -> Option<u8> {
         let v = *self.b.get(self.i)?;
         self.i += 1;
@@ -100,11 +108,7 @@ impl R<'_> {
         Some(f64::from_le_bytes(s.try_into().ok()?))
     }
     fn s(&mut self) -> Option<String> {
-        let n = self.u64()? as usize;
-        let end = self.i.checked_add(n)?;
-        let s = self.b.get(self.i..end)?;
-        self.i = end;
-        Some(std::str::from_utf8(s).ok()?.to_string())
+        Some(std::str::from_utf8(self.bytes()?).ok()?.to_string())
     }
     fn vf64(&mut self) -> Option<Vec<f64>> {
         let n = self.u64()? as usize;
@@ -739,7 +743,7 @@ pub fn decode(bytes: &[u8]) -> Option<Lib> {
         slew_derate: r.f64()?,
     };
     let n = r.u64()? as usize;
-    let mut libraries = Vec::with_capacity(n);
+    let mut libraries = Vec::with_capacity(n.min(1 << 10)); // `n` is only as good as the file
     for _ in 0..n {
         let name = r.s()?;
         let mut names = || -> Option<Vec<String>> { (0..r.u64()?).map(|_| r.s()).collect() };
@@ -859,6 +863,10 @@ pub fn disk_put(key: (u64, u64, bool), lib: &Lib) {
         prune_in(&dir, cache_cap_bytes());
     }
 }
+
+#[cfg(kani)]
+#[path = "proofs/libcache.rs"]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
@@ -1059,6 +1067,16 @@ library (neg) {
         let back = decode(&encode(&lib)).expect("decode");
         let f = |n: &str| (back.cells[n].is_memory, back.cells[n].is_pad, back.cells[n].is_level_shifter);
         assert_eq!((f("M"), f("P"), f("L")), ((true, false, false), (false, true, false), (false, false, true)));
+    }
+
+    #[test]
+    fn a_damaged_count_is_a_miss_not_a_crash() {
+        // the library count follows the magic and thirteen numbers
+        let mut b = encode(&Lib::parse(&big_lib(1)).unwrap());
+        let at = 4 + 13 * 8;
+        assert!(decode(&b).is_some());
+        b[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(decode(&b).is_none());
     }
 
     #[test]
