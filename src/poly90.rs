@@ -99,11 +99,10 @@ pub struct Poly90Set {
     slabs: Vec<Slab>,
 }
 
-/// Merge a list of intervals that may overlap or abut into the canonical sorted disjoint form.
-fn normalize(mut v: Ivals) -> Ivals {
-    v.retain(|(a, b)| b > a);
-    v.sort_unstable();
-    let mut out: Ivals = Vec::with_capacity(v.len());
+/// Merge non-empty intervals, given in order of their starts, that may overlap or abut into the canonical sorted
+/// disjoint form.
+fn merge_sorted(v: impl Iterator<Item = (i32, i32)>) -> Ivals {
+    let mut out: Ivals = Vec::new();
     for (a, b) in v {
         match out.last_mut() {
             // `>=` and not `>`: abutting intervals merge, so abutting rectangles form one region.
@@ -128,11 +127,18 @@ fn combine(a: &[(i32, i32)], b: &[(i32, i32)], keep: fn(bool, bool) -> bool) -> 
     edges.sort_unstable();
     edges.dedup();
 
-    let covers = |v: &[(i32, i32)], lo: i32| v.iter().any(|(s, e)| *s <= lo && lo < *e);
+    // Both lists are sorted and disjoint and `lo` only grows, so each is walked once.
+    let covers = |v: &[(i32, i32)], at: &mut usize, lo: i32| {
+        while *at < v.len() && v[*at].1 <= lo {
+            *at += 1;
+        }
+        *at < v.len() && v[*at].0 <= lo
+    };
+    let (mut ia, mut ib) = (0, 0);
     let mut out: Ivals = Vec::new();
     for w in edges.windows(2) {
         let (lo, hi) = (w[0], w[1]);
-        if keep(covers(a, lo), covers(b, lo)) {
+        if keep(covers(a, &mut ia, lo), covers(b, &mut ib, lo)) {
             match out.last_mut() {
                 Some(last) if last.1 == lo => last.1 = hi,
                 _ => out.push((lo, hi)),
@@ -149,7 +155,8 @@ impl Poly90Set {
 
     /// Build from rectangles. Overlaps and abutments are resolved; order does not matter.
     pub fn from_rects(rects: &[Rect]) -> Poly90Set {
-        let rects: Vec<Rect> = rects.iter().copied().filter(|r| !r.is_empty()).collect();
+        let mut rects: Vec<Rect> = rects.iter().copied().filter(|r| !r.is_empty()).collect();
+        rects.sort_unstable_by_key(|r| (r.x0, r.y0));
         if rects.is_empty() {
             return Poly90Set::default();
         }
@@ -158,15 +165,34 @@ impl Poly90Set {
         xs.dedup();
 
         let mut slabs = Vec::with_capacity(xs.len().saturating_sub(1));
+        // The rectangles over the slab at hand: every x0 and x1 is a slab's edge, so one that has
+        // begun and not ended covers the slab's whole width.
+        // Kept in y0 order, so that merging their intervals needs no sort.
+        let mut open: Vec<Rect> = Vec::new();
+        let mut begin: Vec<Rect> = Vec::new();
+        let mut next = 0;
         for w in xs.windows(2) {
             let (x0, x1) = (w[0], w[1]);
-            let ys = normalize(
-                rects
-                    .iter()
-                    .filter(|r| r.x0 <= x0 && x1 <= r.x1)
-                    .map(|r| (r.y0, r.y1))
-                    .collect(),
-            );
+            open.retain(|r| r.x1 > x0);
+            while next < rects.len() && rects[next].x0 == x0 {
+                begin.push(rects[next]);
+                next += 1;
+            }
+            if !begin.is_empty() {
+                // `rects` is in x0 then y0 order: two sorted lists into one
+                let mut both = Vec::with_capacity(open.len() + begin.len());
+                let mut k = 0;
+                for r in begin.drain(..) {
+                    while k < open.len() && open[k].y0 <= r.y0 {
+                        both.push(open[k]);
+                        k += 1;
+                    }
+                    both.push(r);
+                }
+                both.extend_from_slice(&open[k..]);
+                open = both;
+            }
+            let ys = merge_sorted(open.iter().map(|r| (r.y0, r.y1)));
             slabs.push(Slab { x0, x1, ys });
         }
         let mut s = Poly90Set { slabs };
@@ -259,11 +285,13 @@ impl Poly90Set {
     /// rectangle).
     ///
     /// Exact for a rectilinear set: growing every rectangle of the canonical decomposition and
-    /// unioning the results is the dilation, because the set *is* that union.
+    /// unioning the results is the dilation, because the set *is* that union. Grown as strips
+    /// joined across slabs: slabs are often far narrower than the growth, and one by one each
+    /// would cover its neighbours many times over.
     pub fn bloat(&self, west: i32, east: i32, south: i32, north: i32) -> Poly90Set {
         Poly90Set::from_rects(
             &self
-                .rects()
+                .strips()
                 .into_iter()
                 .map(|r| Rect::new(r.x0 - west, r.y0 - south, r.x1 + east, r.y1 + north))
                 .collect::<Vec<_>>(),
@@ -315,21 +343,16 @@ impl Poly90Set {
     /// violation rather than a smaller fill.
     pub fn keep_sized(&self, min_w: i32, max_w: i32, min_h: i32, max_h: i32) -> Poly90Set {
         let kept: Vec<Rect> = self
-            .polygons()
+            .components()
             .into_iter()
-            .filter_map(|p| {
-                let xs = p.outer.iter().map(|q| q.x);
-                let ys = p.outer.iter().map(|q| q.y);
-                let (x0, x1) = (xs.clone().min()?, xs.max()?);
-                let (y0, y1) = (ys.clone().min()?, ys.max()?);
-                let (w, h) = (x1 - x0, y1 - y0);
+            .filter_map(|c| {
                 // The piece must BE the rectangle, not merely fit in one: an L-shaped offcut has
                 // no holes and the right bounding box, and keeping it would emit a fill shape
-                // that is not the size it claims. Four corners and no holes is exactly a
-                // rectangle, for a rectilinear outline.
-                let is_rectangle = p.outer.len() == 4 && p.holes.is_empty();
-                (is_rectangle && (min_w..=max_w).contains(&w) && (min_h..=max_h).contains(&h))
-                    .then_some(Rect::new(x0, y0, x1, y1))
+                // that is not the size it claims. In the canonical form a rectangle is one slab
+                // with one interval, and nothing else is.
+                let [r] = c.rects()[..] else { return None };
+                ((min_w..=max_w).contains(&r.width()) && (min_h..=max_h).contains(&r.height()))
+                    .then_some(r)
             })
             .collect();
         Poly90Set::from_rects(&kept)
@@ -344,6 +367,92 @@ impl Poly90Set {
             .iter()
             .flat_map(|s| s.ys.iter().map(|(y0, y1)| Rect::new(s.x0, *y0, s.x1, *y1)))
             .collect()
+    }
+
+    /// The rectangles of [`Poly90Set::rects`], those of touching slabs with the same interval joined into one.
+    fn strips(&self) -> Vec<Rect> {
+        let mut out: Vec<Rect> = Vec::new();
+        // the strips that reach the slab before, in y order, by their place in `out`
+        let mut open: Vec<usize> = Vec::new();
+        let mut end = None;
+        for s in &self.slabs {
+            let before = std::mem::take(&mut open);
+            let mut before = before.into_iter().filter(|_| end == Some(s.x0)).peekable();
+            for &(y0, y1) in &s.ys {
+                while before.next_if(|&k| out[k].y0 < y0).is_some() {}
+                match before.next_if(|&k| (out[k].y0, out[k].y1) == (y0, y1)) {
+                    Some(k) => {
+                        out[k].x1 = s.x1;
+                        open.push(k);
+                    }
+                    None => {
+                        open.push(out.len());
+                        out.push(Rect::new(s.x0, y0, s.x1, y1));
+                    }
+                }
+            }
+            end = Some(s.x1);
+        }
+        out
+    }
+
+    /// The connected pieces, each as a set of its own, in the order [`Poly90Set::polygons`] gives
+    /// them. Pieces that meet only at a corner are two.
+    ///
+    /// For a caller that wants the pieces and not their outlines: no outline is traced.
+    pub fn components(&self) -> Vec<Poly90Set> {
+        fn root(up: &mut [usize], mut i: usize) -> usize {
+            while up[i] != i {
+                up[i] = up[up[i]];
+                i = up[i];
+            }
+            i
+        }
+        // Every interval of every slab is a node, numbered in x then y.
+        let mut up: Vec<usize> = (0..self.slabs.iter().map(|s| s.ys.len()).sum()).collect();
+        let mut first = 0;
+        for w in self.slabs.windows(2) {
+            let (left, right) = (&w[0], &w[1]);
+            let next = first + left.ys.len();
+            if left.x1 == right.x0 {
+                let (mut i, mut j) = (0, 0);
+                while i < left.ys.len() && j < right.ys.len() {
+                    let (a, b) = (left.ys[i], right.ys[j]);
+                    if a.0.max(b.0) < a.1.min(b.1) {
+                        let (p, q) = (root(&mut up, first + i), root(&mut up, next + j));
+                        // the smaller number leads: a piece is numbered by its lowest first interval
+                        up[p.max(q)] = p.min(q);
+                    }
+                    if a.1 <= b.1 {
+                        i += 1;
+                    } else {
+                        j += 1;
+                    }
+                }
+            }
+            first = next;
+        }
+        let mut at: Vec<Option<usize>> = vec![None; up.len()];
+        let mut out: Vec<Poly90Set> = Vec::new();
+        let mut n = 0;
+        for s in &self.slabs {
+            for &y in &s.ys {
+                let r = root(&mut up, n);
+                n += 1;
+                let k = *at[r].get_or_insert_with(|| {
+                    out.push(Poly90Set::default());
+                    out.len() - 1
+                });
+                match out[k].slabs.last_mut() {
+                    Some(last) if last.x0 == s.x0 => last.ys.push(y),
+                    _ => out[k].slabs.push(Slab { x0: s.x0, x1: s.x1, ys: vec![y] }),
+                }
+            }
+        }
+        for c in &mut out {
+            c.compact();
+        }
+        out
     }
 
     /// Does the set cover this point?
@@ -1046,6 +1155,37 @@ mod properties {
                 })
                 .collect()
         }
+    }
+
+    /// Rule: the pieces are the polygons, in their order, each covering what its outline encloses less its holes.
+    #[test]
+    fn components_are_the_polygons_in_their_order() {
+        let mut g = Lcg(11);
+        let mut most = 0;
+        for round in 0..400 {
+            let s = Poly90Set::from_rects(&g.rects(3 + round % 25, 12 + (round % 3) as i32 * 14));
+            // half the rounds: the complement in a frame, which has holes and islands
+            let s = if round % 2 == 0 { s } else { Poly90Set::from_rects(&[Rect::new(-1, -1, 45, 45)]).difference(&s) };
+            let (polys, parts) = (s.polygons(), s.components());
+            assert_eq!(polys.len(), parts.len(), "round {round}");
+            most = most.max(parts.len());
+            for (p, c) in polys.iter().zip(&parts) {
+                let encloses = signed_area2(&p.outer) + p.holes.iter().map(|h| signed_area2(h)).sum::<i64>();
+                assert_eq!(encloses, 2 * c.area(), "round {round}");
+                let b = c.bounds().unwrap();
+                let side = |f: fn(&Point) -> i32| (p.outer.iter().map(f).min().unwrap(), p.outer.iter().map(f).max().unwrap());
+                assert_eq!((side(|q| q.x), side(|q| q.y)), ((b.x0, b.x1), (b.y0, b.y1)), "round {round}");
+            }
+            let strips = s.strips();
+            assert!(strips.len() <= s.rects().len());
+            assert_eq!(strips.iter().map(|r| r.width() as i64 * r.height() as i64).sum::<i64>(), s.area(), "round {round}");
+            assert_eq!(Poly90Set::from_rects(&strips), s, "round {round}");
+            let grown: Vec<Rect> = s.rects().iter().map(|r| Rect::new(r.x0 - 1, r.y0 - 3, r.x1 + 2, r.y1)).collect();
+            assert_eq!(s.bloat(1, 2, 3, 0), Poly90Set::from_rects(&grown), "round {round}");
+            let all: Vec<Rect> = parts.iter().flat_map(|c| c.rects()).collect();
+            assert_eq!(Poly90Set::from_rects(&all), s, "round {round}");
+        }
+        assert!(most > 5, "the rounds must reach sets of several pieces");
     }
 
     /// Coverage computed the dumb way: one boolean per unit cell.
