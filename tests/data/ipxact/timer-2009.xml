@@ -1,0 +1,19 @@
+<?xml version="1.0"?>
+<spirit:component xmlns:spirit="http://www.spiritconsortium.org/XMLSchema/SPIRIT/1685-2009">
+  <spirit:vendor>example.org</spirit:vendor><spirit:library>ip</spirit:library>
+  <spirit:name>timer</spirit:name><spirit:version>1.0</spirit:version>
+  <spirit:memoryMaps><spirit:memoryMap><spirit:name>regs</spirit:name>
+    <spirit:addressBlock><spirit:name>b</spirit:name><spirit:baseAddress>0x100</spirit:baseAddress>
+      <spirit:range>4K</spirit:range><spirit:width>32</spirit:width>
+      <spirit:register><spirit:name>CTRL</spirit:name><spirit:addressOffset>0x4</spirit:addressOffset>
+        <spirit:size>32</spirit:size><spirit:access>read-write</spirit:access>
+        <spirit:reset><spirit:value>0x31</spirit:value></spirit:reset>
+        <spirit:field><spirit:name>MODE</spirit:name><spirit:bitOffset>4</spirit:bitOffset><spirit:bitWidth>2</spirit:bitWidth></spirit:field>
+        <spirit:field><spirit:name>EN</spirit:name><spirit:bitOffset>0</spirit:bitOffset><spirit:bitWidth>1</spirit:bitWidth></spirit:field>
+      </spirit:register>
+    </spirit:addressBlock></spirit:memoryMap></spirit:memoryMaps>
+  <spirit:model><spirit:ports><spirit:port><spirit:name>count_o</spirit:name><spirit:wire>
+    <spirit:direction>out</spirit:direction>
+    <spirit:vector><spirit:left>15</spirit:left><spirit:right>0</spirit:right></spirit:vector>
+  </spirit:wire></spirit:port></spirit:ports></spirit:model>
+</spirit:component>

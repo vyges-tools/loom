@@ -1,0 +1,17 @@
+<?xml version="1.0"?>
+<ipxact:component xmlns:ipxact="http://www.accellera.org/XMLSchema/IPXACT/1685-2022">
+  <ipxact:vendor>example.org</ipxact:vendor><ipxact:library>ip</ipxact:library>
+  <ipxact:name>gpio</ipxact:name><ipxact:version>1</ipxact:version>
+  <ipxact:memoryMaps><ipxact:memoryMap><ipxact:name>regs</ipxact:name>
+    <ipxact:addressBlock><ipxact:name>b</ipxact:name><ipxact:baseAddress>0</ipxact:baseAddress>
+      <ipxact:range>64</ipxact:range><ipxact:width>32</ipxact:width>
+      <ipxact:accessPolicies><ipxact:accessPolicy><ipxact:access>read-only</ipxact:access></ipxact:accessPolicy></ipxact:accessPolicies>
+      <ipxact:register><ipxact:name>PIN</ipxact:name>
+        <ipxact:array><ipxact:dim>2</ipxact:dim><ipxact:stride>8</ipxact:stride></ipxact:array>
+        <ipxact:addressOffset>0</ipxact:addressOffset><ipxact:size>32</ipxact:size>
+        <ipxact:field><ipxact:name>LEVEL</ipxact:name><ipxact:bitOffset>0</ipxact:bitOffset><ipxact:bitWidth>8</ipxact:bitWidth></ipxact:field>
+        <ipxact:field><ipxact:name>EDGE</ipxact:name><ipxact:bitOffset>8</ipxact:bitOffset><ipxact:bitWidth>8</ipxact:bitWidth>
+          <ipxact:fieldAccessPolicies><ipxact:fieldAccessPolicy><ipxact:access>read-only</ipxact:access><ipxact:readAction>clear</ipxact:readAction></ipxact:fieldAccessPolicy></ipxact:fieldAccessPolicies></ipxact:field>
+      </ipxact:register>
+    </ipxact:addressBlock></ipxact:memoryMap></ipxact:memoryMaps>
+</ipxact:component>

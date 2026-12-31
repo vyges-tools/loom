@@ -1,0 +1,24 @@
+{
+  "name": "example/uart", "version": "1.2.0", "description": "A UART with <angle> & \"quotes\"",
+  "branding": { "provider": "example.org" },
+  "parameters": [ { "name": "DW", "type": "int", "default": 8 } ],
+  "interfaces": [
+    { "type": "signal", "signals": [
+      { "name": "clk_i", "direction": "input", "width": 1 },
+      { "name": "data_i", "direction": "input", "width": "DW" },
+      { "name": "wide_o", "direction": "output", "width": "DW*2" },
+      { "name": "pad_io", "direction": "inout", "width": 4 } ] },
+    { "type": "signal", "port": "bus_i", "direction": "input", "struct": "uart_pkg::req_t" }
+  ],
+  "registers": [
+    { "name": "CTRL", "offset": "0x00", "access": "RW", "description": "Control", "reset": "0x11", "regwen": "LOCK",
+      "fields": [
+        { "name": "EN", "lsb": 0, "width": 1, "access": "RW", "reset": "0x01" },
+        { "name": "MODE", "lsb": 4, "width": 2, "access": "RW", "reset": "0x01",
+          "enum": [ { "name": "Slow", "value": "0x00" }, { "name": "Fast", "value": "0x01" } ] } ] },
+    { "name": "INTR", "offset": "0x04", "access": "W1C", "description": "Interrupts" },
+    { "name": "FIFO", "offset": "0x40", "access": "RW", "description": "Data", "kind": "window", "size_bytes": 64 },
+    { "name": "LOCK", "offset": "0x80", "access": "MIXED", "description": "Locks",
+      "fields": [ { "name": "A", "lsb": 0, "width": 1, "access": "RW0C" }, { "name": "B", "lsb": 1, "width": 1, "access": "RC" } ] }
+  ]
+}

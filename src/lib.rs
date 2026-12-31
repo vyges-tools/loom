@@ -71,6 +71,9 @@ pub mod waiver_rules;
 /// An RTL constraint file's objects resolved against the elaborated names, and carried to an
 /// implementation netlist through a proved register map.
 pub mod sdc_rtl_map;
+/// IP-XACT (IEEE 1685) components: ports, parameters and registers, read, written, and carried to and
+/// from `vyges-metadata.json` (`vyges loom ipxact`).
+pub mod ipxact;
 /// The `clock_domains` slice of `vyges-metadata.json` the constraint linter reads.
 pub mod ipmeta;
 mod sdc_query;

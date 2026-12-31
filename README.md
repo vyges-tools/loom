@@ -97,6 +97,23 @@ vyges-loom fst-write run.fst -o win.fst --start 1000 --end 2000 top.core   # win
 - The `fst` feature is on by default; `default-features = false` leaves it out. Value-change
   blocks of the two older types (1 and 5) are decoded but no corpus file exercises them yet.
 
+## IP-XACT — ports, parameters and registers
+
+```sh
+vyges-loom ipxact info   component.xml                        # what the file holds
+vyges-loom ipxact import component.xml -o entries.json        # to vyges-metadata.json entries
+vyges-loom ipxact export vyges-metadata.json -o component.xml # to an IEEE 1685-2014 component
+```
+
+- Reads the 1685-2009, -2014 and -2022 forms: memory maps, address blocks, serial banks, register
+  files and arrays (written out one by one), fields with access, reset and named values, wire ports
+  with parametric ranges, parameters. Writes 1685-2014.
+- What a conversion cannot carry over is listed on standard error; `--strict` makes it exit with 1.
+- Not read yet: bus interfaces, file sets, address spaces, designs. The output has not been held
+  against the official schema files yet.
+- `import` gives only what an IP-XACT file knows; license, maturity, target and the other required
+  metadata entries are the owner's to state.
+
 ## Use from Python
 
 The same parse-once / query-many database is available to Python (notebooks,
@@ -138,6 +155,7 @@ built `abi3-py39`) is a thin, additive layer over it — see [`python/README.md`
 | `design` | the in-memory `Design` DB + cross-step state |
 | `verbosity` | shared `-q`/`-v` / `VYGES_LOG` plumbing engines reuse |
 | `vcd`, `saif`, `fst` | switching activity per net, for power |
+| `ipxact` | IP-XACT (IEEE 1685) components: ports, parameters and registers, read, written, and carried to and from `vyges-metadata.json` |
 | `fst_wave`, `fst_writer`, `fst_query` | FST waveforms: full reader, writer, the `fst` query command |
 
 Seeded from `vyges-sta-si`'s in-tree parsers (the most complete in the stack); the

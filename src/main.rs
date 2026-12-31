@@ -45,6 +45,8 @@ COMMANDS:
 
   ⛔ Never convert an FST to VCD to inspect it: the VCD can fill the disk and an agent's
      context. Query the FST in place (vyges loom fst <file> --help).
+  ipxact info|import|export <file>   IP-XACT components: ports, parameters and registers,
+                       to and from vyges-metadata.json (vyges loom ipxact --help)
   version              print version
   help                 print this help
 
@@ -107,9 +109,9 @@ pub fn main() -> ExitCode {
   "schema": "vyges-tool-descriptor/1.1",
   "kind": "multi-command",
   "name": "loom",
-  "summary": "shared design-data foundation — parse netlist / Liberty / SDC / SPEF / LEF / DEF into the design DB; query FST waveforms in place (fst: --info, --list, a --start/--end window, --limit, --sample_at). Never convert an FST to VCD to inspect it: the VCD can exhaust the disk and an agent's context; fst-to-vcd is bounded to a window and a signal list.",
+  "summary": "shared design-data foundation — parse netlist / Liberty / SDC / SPEF / LEF / DEF into the design DB; query FST waveforms in place (fst: --info, --list, a --start/--end window, --limit, --sample_at). Never convert an FST to VCD to inspect it: the VCD can exhaust the disk and an agent's context; fst-to-vcd is bounded to a window and a signal list. ipxact converts IP-XACT components (ports, parameters, registers) to and from vyges-metadata.json.",
   "maturity": "structured",
-  "commands": ["inspect", "check", "fst", "fst-write", "fst-to-vcd"],
+  "commands": ["inspect", "check", "fst", "fst-write", "fst-to-vcd", "ipxact"],
   "assertion": { "not_applicable": true },
   "provenance_limitations": [
       "Reports what the named files contain; it does not verify that they describe the same design, nor that they are the files a flow actually consumed."
@@ -117,6 +119,11 @@ pub fn main() -> ExitCode {
 }"#;
         println!("{DESCRIBE}");
         return ExitCode::SUCCESS;
+    }
+
+    // Takes its own flags too, and needs no feature.
+    if args.first().is_some_and(|a| a == "ipxact") {
+        return ExitCode::from(vyges_loom::ipxact::main(&args[1..]).clamp(0, 255) as u8);
     }
 
     // The FST commands take their own flags (the fst_query contract), so they dispatch before

@@ -1,0 +1,28 @@
+<?xml version="1.0"?>
+<ipxact:component xmlns:ipxact="http://www.accellera.org/XMLSchema/IPXACT/1685-2014">
+  <ipxact:vendor>example.org</ipxact:vendor><ipxact:library>ip</ipxact:library>
+  <ipxact:name>dma</ipxact:name><ipxact:version>2.1</ipxact:version>
+  <ipxact:memoryMaps><ipxact:memoryMap><ipxact:name>regs</ipxact:name>
+    <ipxact:addressBlock><ipxact:name>b</ipxact:name><ipxact:baseAddress>0</ipxact:baseAddress>
+      <ipxact:range>'h400</ipxact:range><ipxact:width>32</ipxact:width>
+      <ipxact:registerFile><ipxact:name>CH</ipxact:name><ipxact:dim>CHANNELS</ipxact:dim>
+        <ipxact:addressOffset>'h40</ipxact:addressOffset><ipxact:range>'h10</ipxact:range>
+        <ipxact:register><ipxact:name>STATUS</ipxact:name><ipxact:addressOffset>'h8</ipxact:addressOffset>
+          <ipxact:size>32</ipxact:size><ipxact:access>read-write</ipxact:access>
+          <ipxact:field><ipxact:name>DONE</ipxact:name><ipxact:bitOffset>0</ipxact:bitOffset>
+            <ipxact:resets><ipxact:reset><ipxact:value>1'b1</ipxact:value></ipxact:reset></ipxact:resets>
+            <ipxact:bitWidth>1</ipxact:bitWidth><ipxact:modifiedWriteValue>oneToClear</ipxact:modifiedWriteValue></ipxact:field>
+          <ipxact:field><ipxact:name>BUSY</ipxact:name><ipxact:bitOffset>1</ipxact:bitOffset>
+            <ipxact:bitWidth>1</ipxact:bitWidth><ipxact:access>read-only</ipxact:access></ipxact:field>
+        </ipxact:register>
+      </ipxact:registerFile>
+    </ipxact:addressBlock></ipxact:memoryMap></ipxact:memoryMaps>
+  <ipxact:model><ipxact:ports><ipxact:port><ipxact:name>data_i</ipxact:name><ipxact:wire>
+    <ipxact:direction>in</ipxact:direction>
+    <ipxact:vectors><ipxact:vector><ipxact:left>dw_id-1</ipxact:left><ipxact:right>0</ipxact:right></ipxact:vector></ipxact:vectors>
+  </ipxact:wire></ipxact:port></ipxact:ports></ipxact:model>
+  <ipxact:parameters>
+    <ipxact:parameter parameterId="dw_id" type="int"><ipxact:name>DW</ipxact:name><ipxact:value>CHANNELS*16</ipxact:value></ipxact:parameter>
+    <ipxact:parameter parameterId="CHANNELS" type="int"><ipxact:name>CHANNELS</ipxact:name><ipxact:value>2</ipxact:value></ipxact:parameter>
+  </ipxact:parameters>
+</ipxact:component>
