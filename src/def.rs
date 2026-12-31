@@ -1104,8 +1104,8 @@ fn orient_pt(x: i64, y: i64, orient: &str) -> (i64, i64) {
         "E" | "R270" => (y, -x),
         "FN" | "MY" => (-x, y),
         "FS" | "MX" => (x, -y),
-        "FW" | "MX90" | "MYR90" => (y, x),
-        "FE" | "MY90" | "MXR90" => (-y, -x),
+        "FW" | "MX90" | "MXR90" => (y, x),
+        "FE" | "MY90" | "MYR90" => (-y, -x),
         _ => (x, y),
     }
 }

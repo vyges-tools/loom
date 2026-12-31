@@ -265,11 +265,13 @@ pub enum PinDir {
 pub struct MacroPin {
     pub name: String,
     pub direction: PinDir,
+    /// The `PORT` shapes in LEF order, each on the layer last named before it, in the macro's
+    /// own coordinates (cut layers included). [`Macro::placed`] puts one on the die.
+    pub shapes: Vec<(String, ObsShape)>,
 }
 
 /// A std-cell abstract from the cell LEF `MACRO` section — the pin list, each pin's
-/// direction, and the cell's footprint (per-pin PORT geometry is still skipped; RC
-/// comes from the tech LEF/liberty).
+/// direction and shapes, and the cell's footprint.
 #[derive(Debug, Clone, Default)]
 pub struct Macro {
     pub name: String,
@@ -281,6 +283,9 @@ pub struct Macro {
     /// around the cell's centre. Using the origin instead displaces every load by half a
     /// cell width, which is invisible on small cells and is not on wide ones.
     pub size_um: (f64, f64),
+    /// `ORIGIN x y ;` in microns: added to every shape, it puts the macro's lower-left corner
+    /// at (0, 0).
+    pub origin_um: (f64, f64),
     /// The macro's `CLASS` as written (`CORE WELLTAP`, `ENDCAP PRE`, `BLOCK`, ...).
     pub class: Option<String>,
     /// Each `PROPERTY LEF58_CLASS "..."` string of the macro (not of a pin), in file order, as
@@ -301,6 +306,28 @@ pub struct Macro {
 }
 
 impl Macro {
+    /// Where a box of this macro lands on the die, in microns, for an instance placed at `at`
+    /// with a DEF orientation: DEF's point is the lower-left corner of the ORIENTED cell, so the
+    /// box turns about the macro's origin and the turned cell is moved back onto that point.
+    #[must_use]
+    pub fn placed(&self, rect: [f64; 4], at: (f64, f64), orient: &str) -> [f64; 4] {
+        let (w, h) = self.size_um;
+        let turn = |x: f64, y: f64| match orient {
+            "S" | "R180" => (w - x, h - y),
+            "FN" | "MY" => (w - x, y),
+            "FS" | "MX" => (x, h - y),
+            "W" | "R90" => (h - y, x),
+            "E" | "R270" => (y, w - x),
+            "FW" | "MX90" | "MXR90" => (y, x),
+            "FE" | "MY90" | "MYR90" => (h - y, w - x),
+            _ => (x, y),
+        };
+        let (ox, oy) = self.origin_um;
+        let (x0, y0) = turn(rect[0] + ox, rect[1] + oy);
+        let (x1, y1) = turn(rect[2] + ox, rect[3] + oy);
+        [x0.min(x1) + at.0, y0.min(y1) + at.1, x0.max(x1) + at.0, y0.max(y1) + at.1]
+    }
+
     /// The class the macro ends up with, as odb's master type reads (`lefinReader::macro`): the
     /// `CLASS` first, then each `LEF58_CLASS` string over it in file order, written back as class
     /// words (`ENDCAP LEFTEDGE`, `CORE WELLTAP`). See [`lef58_class_type`] for how a string is read.
@@ -733,7 +760,7 @@ impl std::fmt::Display for LefError {
 }
 impl std::error::Error for LefError {}
 
-/// One OBS shape statement (`RECT [MASK n] x1 y1 x2 y2 ;` or `POLYGON [MASK n] x y ... ;`),
+/// One OBS or PORT shape statement (`RECT [MASK n] x1 y1 x2 y2 ;` or `POLYGON [MASK n] x y ... ;`),
 /// tokens with the `;` still attached or separate. `ITERATE` forms and anything unreadable
 /// give `None` (dropped, not guessed at).
 fn obs_shape(words: &[String]) -> Option<ObsShape> {
@@ -772,6 +799,8 @@ impl Lef {
         // inside a macro's OBS block: the layer the shapes go on, and a shape statement
         // still open (a POLYGON may span lines; it ends at `;`)
         let mut obs: Option<(String, Vec<String>)> = None;
+        // the same for the current pin's PORT shapes
+        let mut port: (String, Vec<String>) = (String::new(), Vec::new());
         // a macro `PROPERTY` statement still open: the raw text so far (a quoted string may span
         // lines, and nothing inside it is a keyword)
         let mut macro_prop: Option<String> = None;
@@ -1051,6 +1080,22 @@ impl Lef {
                     }
                     continue;
                 }
+                if let Some(p) = cur_pin.as_mut() {
+                    let (layer, open) = &mut port;
+                    if !open.is_empty() || matches!(toks.first(), Some(&("RECT" | "POLYGON"))) {
+                        open.extend(toks.iter().map(|t| t.to_string()));
+                        if open.last().is_some_and(|t| t.ends_with(';')) {
+                            if let Some(shape) = obs_shape(&std::mem::take(open)) {
+                                p.shapes.push((layer.clone(), shape));
+                            }
+                        }
+                        continue;
+                    }
+                    if let ["LAYER", name, ..] = toks.as_slice() {
+                        *layer = name.trim_end_matches(';').to_string();
+                        continue;
+                    }
+                }
                 match toks.as_slice() {
                     ["OBS", ..] if cur_pin.is_none() => {
                         obs = Some((String::new(), Vec::new()));
@@ -1059,7 +1104,9 @@ impl Lef {
                         cur_pin = Some(MacroPin {
                             name: name.to_string(),
                             direction: PinDir::default(),
+                            shapes: Vec::new(),
                         });
+                        port = (String::new(), Vec::new());
                     }
                     ["DIRECTION", d, ..] => {
                         if let Some(p) = cur_pin.as_mut() {
@@ -1117,7 +1164,13 @@ impl Lef {
                             m.size_um = (w, h);
                         }
                     }
-                    _ => {} // ORIGIN/FOREIGN/PORT/LAYER/RECT... ignored
+                    // ORIGIN <x> <y> ;
+                    ["ORIGIN", x, y, ..] if cur_pin.is_none() => {
+                        if let (Ok(x), Ok(y)) = (x.parse::<f64>(), y.trim_end_matches(';').parse::<f64>()) {
+                            m.origin_um = (x, y);
+                        }
+                    }
+                    _ => {} // FOREIGN/PORT/VIA... ignored
                 }
                 continue;
             }
@@ -1646,6 +1699,45 @@ mod reference_rule_tests {
             ]
         );
         assert!(lef.macros["m"].pins.contains_key("a"), "the macro still closes its pins");
+    }
+
+    /// Rules (LEF MACRO PIN): each PORT shape is kept on the layer last named in the pin; `MASK n`
+    /// is skipped; a POLYGON may span lines; an antenna line that names a layer is not a layer.
+    #[test]
+    fn macro_pin_shapes() {
+        let lef = Lef::parse(
+            "MACRO m\n  ORIGIN 1 2 ;\n  SIZE 4 BY 10 ;\n  PIN a\n    DIRECTION INPUT ;\n    ANTENNAGATEAREA 0.1 LAYER metal2 ;\n    PORT\n      LAYER metal1 ;\n        RECT MASK 2 0 0 1 1 ;\n\
+             POLYGON 0 0 2 0\n 2 2 0 2 ;\n      LAYER via1 ;\n        RECT 0 0 0.5 0.5 ;\n    END\n  END a\n  PIN b\n    PORT\n      LAYER metal3 ;\n        RECT 1 1 2 2 ;\n    END\n  END b\nEND m\n",
+        )
+        .unwrap();
+        let m = &lef.macros["m"];
+        assert_eq!(
+            m.pins["a"].shapes,
+            [
+                ("metal1".to_string(), ObsShape::Rect([0.0, 0.0, 1.0, 1.0])),
+                ("metal1".to_string(), ObsShape::Polygon(vec![(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)])),
+                ("via1".to_string(), ObsShape::Rect([0.0, 0.0, 0.5, 0.5])),
+            ]
+        );
+        assert_eq!(m.pins["b"].shapes, [("metal3".to_string(), ObsShape::Rect([1.0, 1.0, 2.0, 2.0]))]);
+        assert_eq!(m.origin_um, (1.0, 2.0));
+    }
+
+    /// Rules (DEF COMPONENTS): the placement point is the lower-left corner of the cell after it
+    /// is turned, for all eight orientations; ORIGIN is added to a shape first.
+    #[test]
+    fn a_shape_is_placed_with_its_cell() {
+        let m = Macro { size_um: (4.0, 10.0), origin_um: (0.5, 0.0), ..Macro::default() };
+        // the box is (1,1)-(2,3) from the cell's lower-left corner
+        let at = |o: &str| m.placed([0.5, 1.0, 1.5, 3.0], (100.0, 200.0), o);
+        assert_eq!(at("N"), [101.0, 201.0, 102.0, 203.0]);
+        assert_eq!(at("S"), [102.0, 207.0, 103.0, 209.0]);
+        assert_eq!(at("FN"), [102.0, 201.0, 103.0, 203.0]);
+        assert_eq!(at("FS"), [101.0, 207.0, 102.0, 209.0]);
+        assert_eq!(at("W"), [107.0, 201.0, 109.0, 202.0]);
+        assert_eq!(at("E"), [101.0, 202.0, 103.0, 203.0]);
+        assert_eq!(at("FW"), [101.0, 201.0, 103.0, 202.0]);
+        assert_eq!(at("FE"), [107.0, 202.0, 109.0, 203.0]);
     }
 
     #[test]
