@@ -109,8 +109,8 @@ vyges-loom ipxact export vyges-metadata.json -o component.xml # to an IEEE 1685-
   files and arrays (written out one by one), fields with access, reset and named values, wire ports
   with parametric ranges, parameters. Writes 1685-2014.
 - What a conversion cannot carry over is listed on standard error; `--strict` makes it exit with 1.
-- Not read yet: bus interfaces, file sets, address spaces, designs. The output has not been held
-  against the official schema files yet.
+- The output validates against Accellera's 1685-2014 schema files.
+- Not read yet: bus interfaces, file sets, address spaces, designs.
 - `import` gives only what an IP-XACT file knows; license, maturity, target and the other required
   metadata entries are the owner's to state.
 
